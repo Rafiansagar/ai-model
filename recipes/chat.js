@@ -8,8 +8,9 @@
 //
 // Needs: a page served over http(s) (not opened as a file). The GPU path needs https or localhost.
 // The models are small on purpose, so a mid-range computer can run them:
-//   qwen  Qwen2.5 0.5B Instruct  about 786 MB on the GPU, 512 MB on the CPU (once). Many languages.
-//   smol  SmolLM2 360M Instruct  about 388 MB on the GPU, 365 MB on the CPU (once). English, lightest.
+//   qwen  Qwen2.5 0.5B Instruct  about 2 GB on the GPU, 512 MB on the CPU (once). Many languages.
+//   smol  SmolLM2 360M Instruct  about 1.45 GB on the GPU, 365 MB on the CPU (once). English, lightest.
+//   coder Qwen2.5-Coder 3B Instruct  about 3.2 GB, GPU only (the CPU build doesn't fit in browser memory). Best for code.
 // After the first download the browser loads the model from its cache.
 //
 // Context: each reply sees at most CONTEXT_TOKENS tokens (the conversation plus the answer). The
@@ -18,28 +19,32 @@
 // prompt hung the GPU and Chrome switched WebGPU off until restart. 2,048 keeps both safe.
 // The oldest messages are left out first: fitMessages() says which ones are sent.
 
-import { pipeline, AutoTokenizer, TextStreamer } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1';
+import { pipeline, AutoTokenizer, TextStreamer, StoppingCriteria, TemperatureLogitsWarper } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1';
 
 export const MODELS = {
   qwen: 'onnx-community/Qwen2.5-0.5B-Instruct',
   smol: 'HuggingFaceTB/SmolLM2-360M-Instruct',
+  coder: 'onnx-community/Qwen2.5-Coder-3B-Instruct',
 };
+const GPU_ONLY = ['coder'];
 export const SYSTEM = 'You are a helpful assistant. Answer clearly and briefly. When the user shares a file, answer from its contents.';
-export const CONTEXT_TOKENS = 2048; // conversation + answer
-export const ANSWER_TOKENS = 400;   // kept free for the answer (about 300 words)
+export const CONTEXT_TOKENS = 3048; // conversation + answer
+export const ANSWER_TOKENS = 800;   // room compact keeps free for the answer; not a cap, answers run until the model ends them
 
 let chat, loadedOn, loadedModel;
 
-// Load a model once. model: 'qwen' (default) or 'smol'. device: 'webgpu' or 'wasm' (CPU); picked for you if left out.
+// Load a model once. model: 'qwen' (default), 'smol' or 'coder'. device: 'webgpu' or 'wasm' (CPU); picked for you if left out.
 export async function load({ model = 'qwen', device, onProgress } = {}) {
   if (!MODELS[model]) throw new Error(`Unknown model "${model}". Use ${Object.keys(MODELS).join(' or ')}.`);
   if (chat && loadedModel === model) return { device: loadedOn, model };
   if (chat) { await chat.dispose().catch(() => {}); chat = null; }
   const gpu = navigator.gpu ? await navigator.gpu.requestAdapter().catch(() => null) : null;
   device ??= gpu ? 'webgpu' : 'wasm';
-  // 4-bit weights on the GPU, 8-bit on the CPU. Not q4f16: its half-precision maths overflows on
-  // some GPUs and the model answers in garbage.
-  const dtype = device === 'webgpu' ? 'q4' : 'q8';
+  if (device !== 'webgpu' && GPU_ONLY.includes(model)) throw new Error('This model needs WebGPU, and this browser has none. Pick a smaller model.');
+  // On the GPU the small models run at full precision: 4-bit weights left Qwen 0.5B writing doubled
+  // words and loops ("GiveGiveGive"). Not fp16 or q4f16: half-precision maths overflows on some GPUs.
+  // The 3B coder is too big for that and copes with 4-bit. 8-bit on the CPU.
+  const dtype = device !== 'webgpu' ? 'q8' : GPU_ONLY.includes(model) ? 'q4' : 'fp32';
   chat = await pipeline('text-generation', MODELS[model], { device, dtype, progress_callback: onProgress });
   loadedOn = device;
   loadedModel = model;
@@ -88,12 +93,40 @@ export async function reply(messages, { model = 'qwen', system = SYSTEM, maxToke
     callback_function: (text) => onProgress?.({ status: 'token', text }),
   });
   const out = await chat([{ role: 'system', content: system }, ...fit.messages], {
-    max_new_tokens: maxTokens,
-    do_sample: false,
-    repetition_penalty: 1.1,
+    // No cap of our own: only the model's own maximum length, or a loop, can stop it.
+    max_new_tokens: (chat.model.config.max_position_embeddings ?? 32768) - fit.tokens,
+    // Qwen's recommended settings. transformers.js 3.7.1 ignores temperature and top_p when sampling,
+    // so temperature goes in as a processor; top_k it does apply.
+    do_sample: true,
+    top_k: 20,
+    logits_processor: [new TemperatureLogitsWarper(0.7)],
+    repetition_penalty: 1.05,
+    stopping_criteria: new LoopStop(fit.tokens),
     streamer,
   });
   return out[0].generated_text.at(-1).content.trim();
+}
+
+// Ends an answer stuck in a loop: the last LOOP_TOKENS generated tokens repeat with a period of
+// 1-64 tokens ("GiveGiveGive", "of the file size of the file size"). Long enough that a code block's
+// repeated lines don't trip it.
+const LOOP_TOKENS = 80;
+class LoopStop extends StoppingCriteria {
+  constructor(promptTokens) { super(); this.start = promptTokens; }
+  _call(inputIds) {
+    return inputIds.map((ids) => {
+      const n = ids.length;
+      if (n - this.start < LOOP_TOKENS + 1) return false;
+      for (let p = 1; p <= 64; p++) {
+        const need = Math.max(LOOP_TOKENS, 3 * p);
+        if (n - this.start < need + p) break;
+        let run = 0;
+        while (run < need && ids[n - 1 - run] === ids[n - 1 - run - p]) run++;
+        if (run >= need) return true;
+      }
+      return false;
+    });
+  }
 }
 
 // ---------- compacting ----------
@@ -103,7 +136,7 @@ export async function reply(messages, { model = 'qwen', system = SYSTEM, maxToke
 export const SUMMARY_TOKENS = 260;
 const SUMMARY_SYSTEM = 'You write accurate, short summaries of conversations. Never add anything that was not said.';
 
-function summaryMessages(transcript, previous) {
+export function summaryMessages(transcript, previous) {
   const prompt = (previous ? `Summary so far:\n${previous}\n\n` : '')
     + `Conversation${previous ? ' since then' : ''}:\n${transcript}\n\n`
     + 'Write one summary of the whole conversation as short bullet points, under 150 words. '
@@ -142,7 +175,7 @@ export async function summarize(transcript, { model = 'qwen', previous = '', onP
 }
 
 // Drop repeated lines, and a last line cut off by the length limit.
-function tidySummary(text, tokenizer) {
+export function tidySummary(text, tokenizer) {
   let lines = text.trim().split('\n').map((l) => l.trimEnd()).filter(Boolean);
   const seen = new Set();
   lines = lines.filter((l) => { const k = l.replace(/^[-*•\d.)\s]+/, '').toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });

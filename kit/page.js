@@ -538,9 +538,9 @@ const STARTS = {
       h('tbody', {}, h('tr', {}, h('td', {}, h('a', { href: 'https://huggingface.co/onnx-community/Florence-2-base-ft', target: '_blank', rel: 'noopener' }, 'Florence-2 base')),
         h('td', {}, 'Captions, reading text, finding and outlining things'), h('td', {}, '357 MB GPU, 667 MB CPU'), h('td', {}, 'MIT')),
       h('tr', {}, h('td', {}, h('a', { href: 'https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct', target: '_blank', rel: 'noopener' }, 'Qwen2.5 0.5B Instruct')),
-        h('td', {}, 'Chat: answers questions, many languages'), h('td', {}, '786 MB GPU, 512 MB CPU'), h('td', {}, 'Apache 2.0')),
+        h('td', {}, 'Chat: answers questions, many languages'), h('td', {}, '2 GB GPU, 512 MB CPU'), h('td', {}, 'Apache 2.0')),
       h('tr', {}, h('td', {}, h('a', { href: 'https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct', target: '_blank', rel: 'noopener' }, 'SmolLM2 360M Instruct')),
-        h('td', {}, 'Chat on weaker computers, English'), h('td', {}, '388 MB GPU, 365 MB CPU'), h('td', {}, 'Apache 2.0'))))));
+        h('td', {}, 'Chat on weaker computers, English'), h('td', {}, '1.45 GB GPU, 365 MB CPU'), h('td', {}, 'Apache 2.0'))))));
   },
 
   load(main) {

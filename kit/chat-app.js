@@ -1,18 +1,20 @@
-// The chat app (chat.html): conversation, chat history, model picker. The model itself runs in
+// The chat app (chat.html): conversation, chat history, model picker. The browser models run in
 // recipes/chat.js inside a background worker under the safe-runner watchdog, so a heavy answer is
-// stopped and the model unloaded before it can freeze the computer.
+// stopped and the model unloaded before it can freeze the computer. LM Studio's models run in the
+// LM Studio app on this computer, reached through recipes/lmstudio.js.
 
-import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=11';
+import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=15';
 // The same chat.js the worker runs, here only for its tokenizer: counting what fits in the context.
 import { MODELS as REPOS, SYSTEM, loadTokenizer, fitMessages, countTokens, countSummaryPrompt, withSummary,
-  CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=11';
+  summaryMessages, tidySummary, CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=15';
+import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=15';
 
-const V = 11; // bump with the recipe, so browsers fetch the new chat.js (keep the two imports above in step)
+const V = 15; // bump with the recipe, so browsers fetch the new chat.js (keep the imports above in step)
 const MODELS = {
-  qwen: { name: 'Qwen2.5 0.5B', note: 'Best answers. Understands many languages.', size: { webgpu: '786 MB', wasm: '512 MB' } },
-  smol: { name: 'SmolLM2 360M', note: 'Lightest, for weaker computers. English only.', size: { webgpu: '388 MB', wasm: '365 MB' } },
+  qwen: { name: 'Qwen2.5 0.5B', note: 'Best answers. Understands many languages.', size: { webgpu: '2 GB', wasm: '512 MB' } },
+  smol: { name: 'SmolLM2 360M', note: 'Lightest, for weaker computers. English only.', size: { webgpu: '1.45 GB', wasm: '365 MB' } },
+  coder: { name: 'Qwen2.5-Coder 3B', note: 'Best for code. Needs a good GPU; slower answers.', size: { webgpu: '3.2 GB', wasm: null } },
 };
-const LIMIT = { webgpu: 120_000, wasm: 240_000 }; // one answer
 const SUGGEST = [
   'Explain what a WordPress plugin is',
   'Give me 3 tips to make a website faster',
@@ -103,7 +105,17 @@ async function colorize(root) {
 let chats = [];
 try { chats = JSON.parse(localStorage.getItem(STORE)) || []; } catch {}
 let current = null;           // the open chat: { id, title, messages, updated }
+// LM Studio's models join MODELS as 'lms:<id>' once its server answers.
+let lmsState = 'unknown'; // 'unknown' | 'ok' | 'off' (server not reachable)
+const isLms = (k) => !!MODELS[k]?.lms;
+const lmsName = (id) => id.replace(/-(instruct|chat|it)$/i, '').replace(/^./, (c) => c.toUpperCase());
+function addLms({ id, context, quant, loaded }) {
+  MODELS[`lms:${id}`] = { lms: id, name: lmsName(id), context, quant, loaded };
+}
+if (localStorage.getItem(PREFS)?.startsWith('lms:')) addLms({ id: localStorage.getItem(PREFS).slice(4), context: 4096 });
 let model = MODELS[localStorage.getItem(PREFS)] ? localStorage.getItem(PREFS) : 'qwen';
+// How many tokens the chosen model sees at once.
+const ctx = () => MODELS[model]?.context ?? CONTEXT_TOKENS;
 let loaded = null;            // { model, device } in the worker
 let warming = null;           // a background load started when the page opened: { model, promise }
 let answering = false;        // an answer is being written (the Stop button is showing)
@@ -120,28 +132,71 @@ const save = () => {
 
 // ---------- the model runner ----------
 const runner = createSafeRunner(`recipes/chat.js?v=${V}` /* relative to the page */, {
-  timeLimitMs: LIMIT.wasm,
-  onProgress(e) {
-    if (e?.status === 'summary') { live?.onSummary?.(e.text ?? ''); return; }
-    if (e?.status === 'token') {
-      if (!live) return;
-      live.text += e.text ?? '';
-      live.raf ??= requestAnimationFrame(() => { live && (live.raf = null, paint(live)); });
-      return;
-    }
-    if (e?.status !== 'progress' || !e.file || !live) return;
-    progress[e.file] = e.progress;
-    const vals = Object.values(progress);
-    const pct = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
-    // Transformers.js reports progress for files read from the browser's cache too, so say which.
-    const name = MODELS[model].name;
-    const weights = Object.keys(progress).some((f) => f.endsWith('.onnx')); // the big file, not just the small ones
-    live.loading.textContent = pct >= 100 && weights
-      ? `Starting ${name}…`
-      : live.cached ? `Loading ${name} from this browser — ${pct}%` : `Downloading ${name} (first time only) — ${pct}%`;
-    live.bar.style.width = `${pct}%`;
-  },
+  timeLimitMs: Infinity, // no time limit: used locally, and Stop ends a long answer
+  onProgress: onBeat,
 });
+
+// Progress from the model: download progress, and the answer or summary as it's written.
+function onBeat(e) {
+  if (e?.status === 'summary') { live?.onSummary?.(e.text ?? ''); return; }
+  if (e?.status === 'token') {
+    if (!live) return;
+    live.text += e.text ?? '';
+    live.raf ??= requestAnimationFrame(() => { live && (live.raf = null, paint(live)); });
+    return;
+  }
+  if (e?.status !== 'progress' || !e.file || !live) return;
+  progress[e.file] = e.progress;
+  const vals = Object.values(progress);
+  const pct = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+  // Transformers.js reports progress for files read from the browser's cache too, so say which.
+  const name = MODELS[model].name;
+  const weights = Object.keys(progress).some((f) => f.endsWith('.onnx')); // the big file, not just the small ones
+  live.loading.textContent = pct >= 100 && weights
+    ? `Starting ${name}…`
+    : live.cached ? `Loading ${name} from this browser — ${pct}%` : `Downloading ${name} (first time only) — ${pct}%`;
+  live.bar.style.width = `${pct}%`;
+}
+
+// ---------- LM Studio ----------
+let lmsAbort = null; // stops the answer LM Studio is writing
+
+// Ask LM Studio for its models and put them in the picker.
+async function refreshLms() {
+  try {
+    const list = await listModels();
+    for (const k of Object.keys(MODELS)) if (isLms(k) && k !== model) delete MODELS[k];
+    for (const m of list) addLms(m);
+    lmsState = 'ok';
+  } catch { lmsState = 'off'; }
+  renderPicker();
+  updateMeter();
+}
+
+// One streamed request to LM Studio, its pieces shown as they arrive.
+async function viaLms(messages, { maxTokens, status = 'token' } = {}) {
+  lmsAbort = new AbortController();
+  try {
+    return (await lmsChat(MODELS[model].lms, messages, { signal: lmsAbort.signal, maxTokens, onToken: (text) => onBeat({ status, text }) })).trim();
+  } catch (err) {
+    if (err.name === 'AbortError') throw new Stopped('user', 'Stopped.');
+    if (err instanceof TypeError) throw new Error(`Couldn't reach LM Studio at ${LMS}. Start its server (Developer tab) and turn on CORS in its settings.`);
+    throw err;
+  } finally { lmsAbort = null; }
+}
+
+// Write the answer: in the worker for a browser model, in LM Studio for one of its models.
+async function reply(messages, system) {
+  if (!isLms(model)) return runner.call('reply', messages, { model, system });
+  const fit = fitMessages(await tokenizer(), messages, { system, contextTokens: ctx() });
+  if (!fit.fits) throw new Error(`The message is too long: ${fit.tokens} tokens, and at most ${fit.budget} fit.`);
+  return viaLms([{ role: 'system', content: system }, ...fit.messages]);
+}
+
+async function summarize(transcript, previous, tok) {
+  if (!isLms(model)) return runner.call('summarize', transcript, { model, previous });
+  return tidySummary(await viaLms(summaryMessages(transcript, previous), { maxTokens: SUMMARY_TOKENS, status: 'summary' }), tok);
+}
 
 function setStatus(state, text) {
   $('status').dataset.state = state;
@@ -150,6 +205,7 @@ function setStatus(state, text) {
 
 // Is this model's weights file already saved in the browser (Cache Storage, or IndexedDB on plain http)?
 async function isSaved(key) {
+  if (isLms(key)) return true;
   try {
     const store = 'caches' in self && self.isSecureContext ? await caches.open('transformers-cache') : null;
     if (!store) return false;
@@ -162,28 +218,39 @@ function renderPicker() {
   $('pickerName').textContent = MODELS[model].name;
   const menu = $('pickerMenu');
   menu.replaceChildren();
-  for (const [key, m] of Object.entries(MODELS)) {
-    const b = el('button', 'pick');
-    b.type = 'button';
-    b.setAttribute('role', 'menuitemradio');
-    b.setAttribute('aria-checked', String(key === model));
-    const txt = el('span', 'pick-text');
-    txt.append(el('strong', null, m.name), el('span', null, m.note), el('small', null, `Download once: ${m.size.webgpu} (GPU) · ${m.size.wasm} (CPU)`));
-    const tick = el('span', 'pick-tick');
-    tick.innerHTML = ICON.check;
-    b.append(txt, tick);
-    b.onclick = () => {
-      model = key;
-      localStorage.setItem(PREFS, key);
-      closePicker();
-      renderPicker();
-      if (loaded && loaded.model !== key) setStatus('idle', 'Loads on next message');
-      maybeWarm();
-      updateMeter();
-      $('input').focus();
-    };
-    menu.append(b);
-  }
+  const entries = Object.entries(MODELS);
+  const inBrowser = entries.filter(([k]) => !isLms(k)), inLms = entries.filter(([k]) => isLms(k));
+  menu.append(el('div', 'pick-head', 'In this browser'));
+  for (const e of inBrowser) menu.append(pickItem(...e));
+  menu.append(el('div', 'pick-head', 'On this PC · LM Studio'));
+  if (lmsState === 'off') menu.append(el('p', 'pick-note', `LM Studio isn't reachable. Start its server (Developer tab) with CORS turned on, then open this menu again.`));
+  else if (lmsState === 'unknown') menu.append(el('p', 'pick-note', 'Looking for LM Studio…'));
+  else if (!inLms.length) menu.append(el('p', 'pick-note', 'LM Studio has no chat models downloaded yet.'));
+  for (const e of inLms) menu.append(pickItem(...e));
+}
+
+function pickItem(key, m) {
+  const b = el('button', 'pick');
+  b.type = 'button';
+  b.setAttribute('role', 'menuitemradio');
+  b.setAttribute('aria-checked', String(key === model));
+  const txt = el('span', 'pick-text');
+  if (m.lms) txt.append(el('strong', null, m.name), el('small', null, `${m.quant ? `${m.quant} · ` : ''}${m.context.toLocaleString()} tokens · ${m.loaded ? 'loaded' : 'loads on first message'}`));
+  else txt.append(el('strong', null, m.name), el('span', null, m.note), el('small', null, `Download once: ${m.size.webgpu} (GPU) · ${m.size.wasm ? `${m.size.wasm} (CPU)` : 'GPU only'}`));
+  const tick = el('span', 'pick-tick');
+  tick.innerHTML = ICON.check;
+  b.append(txt, tick);
+  b.onclick = () => {
+    model = key;
+    localStorage.setItem(PREFS, key);
+    closePicker();
+    renderPicker();
+    if (loaded && loaded.model !== key) setStatus('idle', 'Loads on next message');
+    maybeWarm();
+    updateMeter();
+    $('input').focus();
+  };
+  return b;
 }
 function closePicker() { $('pickerMenu').hidden = true; $('pickerBtn').setAttribute('aria-expanded', 'false'); }
 $('pickerBtn').onclick = (e) => {
@@ -192,6 +259,7 @@ $('pickerBtn').onclick = (e) => {
   const open = $('pickerMenu').hidden;
   $('pickerMenu').hidden = !open;
   $('pickerBtn').setAttribute('aria-expanded', String(open));
+  if (open) refreshLms();
 };
 document.addEventListener('click', (e) => { if (!e.target.closest('.picker')) closePicker(); });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closePicker(); closeSide(); } });
@@ -363,13 +431,13 @@ function openChat(c, { url = true } = {}) {
 // and set up on the GPU or CPU (about 4 s on a GPU, 45 s on a CPU). When the chosen model is
 // already saved, start that as soon as the page opens, so it's usually ready by the first message.
 // Never for a model that isn't saved: a first download only happens when someone sends.
-const label = (l) => `${MODELS[l.model].name} · ${l.device === 'webgpu' ? 'GPU' : 'CPU'}`;
+const where = (d) => (d === 'lms' ? 'LM Studio' : d === 'webgpu' ? 'GPU' : 'CPU');
+const label = (l) => `${MODELS[l.model]?.name ?? l.model} · ${where(l.device)}`;
 
 function warm(key) {
   if (loaded?.model === key || warming || answering) return;
   const promise = runner.call('load', { model: key }).then((r) => {
     loaded = r;
-    runner.setTimeLimit(LIMIT[r.device] ?? LIMIT.wasm);
     return r;
   });
   warming = { model: key, promise };
@@ -381,6 +449,7 @@ function warm(key) {
 }
 
 async function maybeWarm() {
+  if (isLms(model)) return;
   if (location.protocol === 'file:' || loaded?.model === model || warming || answering) return;
   if (await isSaved(model)) warm(model);
 }
@@ -389,7 +458,7 @@ async function maybeWarm() {
 function stopAnswer() {
   if (!answering) return;
   cancelled = true;
-  runner.stop();
+  if (lmsAbort) lmsAbort.abort(); else runner.stop();
 }
 
 // ---------- sending ----------
@@ -407,6 +476,7 @@ function waitBox() {
 
 // Make sure the chosen model is in the worker: wait for a background start, or load it.
 async function ensureModel(l) {
+  if (isLms(model)) { loaded = { model, device: 'lms' }; return; } // LM Studio loads it on the first request
   if (warming) { // the page started loading a model when it opened: let that finish first
     l.cached = true; // only saved models are started in the background
     l.loading.textContent = `Starting ${MODELS[warming.model].name}…`;
@@ -421,7 +491,6 @@ async function ensureModel(l) {
     l.rail.hidden = false;
     setStatus('busy', 'Loading…');
     loaded = await runner.call('load', { model });
-    runner.setTimeLimit(LIMIT[loaded.device] ?? LIMIT.wasm);
     l.rail.hidden = true;
   }
 }
@@ -441,7 +510,7 @@ async function answer() {
     // Auto-compact: when the chat no longer fits, summarise its older part instead of forgetting it.
     if (autoCompact()) {
       const tok = await tokenizer();
-      const fit = fitMessages(tok, liveMessages(chat).map(forModel), { system: systemFor(chat) });
+      const fit = fitMessages(tok, liveMessages(chat).map(forModel), { system: systemFor(chat), contextTokens: ctx() });
       const end = chat.messages.length - (KEEP_RECENT + 1); // the last exchange and the new question stay
       if (fit.dropped && end - (summaryOf(chat)?.upto ?? 0) >= 2) {
         loading.textContent = 'Memory is full: summarising earlier messages…';
@@ -451,9 +520,9 @@ async function answer() {
       }
     }
     loading.textContent = '';
-    setStatus('busy', loaded.device === 'webgpu' ? 'Writing · GPU' : 'Writing · CPU');
+    setStatus('busy', `Writing · ${where(loaded.device)}`);
     const t0 = performance.now();
-    const text = await runner.call('reply', liveMessages(chat).map(forModel), { model, system: systemFor(chat) });
+    const text = await reply(liveMessages(chat).map(forModel), systemFor(chat));
     const time = `${((performance.now() - t0) / 1000).toFixed(1)} s`;
     chat.messages.push({ role: 'assistant', content: text || '(No answer.)', time });
     if (chat === current) {
@@ -469,7 +538,7 @@ async function answer() {
       addTools({ tools: ui.tools, text: partial });
       colorize(ui.body);
     } else ui.li.remove();
-    if (err instanceof Stopped) loaded = null;
+    if (err instanceof Stopped && !isLms(model)) loaded = null;
     if (!(err instanceof Stopped && err.reason === 'user')) {
       noteTurn(err instanceof Stopped
         ? `${err.message} The model was unloaded to protect the computer. Try a shorter question, or switch to SmolLM2 360M.`
@@ -498,7 +567,7 @@ async function send(text, files = []) {
   if (files.length) msg.files = files.map(({ name, size, text: t, tokens, cut, pages }) => ({ name, size, text: t, tokens, cut, pages }));
   const tok = await tokenizer().catch(() => null);
   if (tok) {
-    const one = fitMessages(tok, [forModel(msg)]);
+    const one = fitMessages(tok, [forModel(msg)], { contextTokens: ctx() });
     if (!one.fits) {
       noteTurn(`That message is too long for the model's memory: ${one.tokens.toLocaleString()} tokens, and at most ${one.budget.toLocaleString()} fit. Shorten it or remove a file.`, 'err');
       return false;
@@ -618,7 +687,7 @@ async function compact(chat, { end, l, tok }) {
   let previous = summaryOf(chat)?.text ?? '';
   let i = start;
   while (i < end) {
-    const room = CONTEXT_TOKENS - SUMMARY_TOKENS - countSummaryPrompt(tok, '', previous) - 40;
+    const room = ctx() - SUMMARY_TOKENS - countSummaryPrompt(tok, '', previous) - 40;
     if (room < 150) throw new Error('The summary so far is too long to add to. Edit it shorter, or start a new chat.');
     const lines = [];
     let used = 0;
@@ -635,7 +704,7 @@ async function compact(chat, { end, l, tok }) {
     let words = 0;
     l.loading.textContent = `${part}…`;
     l.onSummary = (t) => { words += t.split(/\s+/).filter(Boolean).length; l.loading.textContent = `${part}: ${words} words written`; };
-    previous = await runner.call('summarize', lines.join('\n\n'), { model, previous });
+    previous = await summarize(lines.join('\n\n'), previous, tok);
     if (cancelled) throw new Stopped('user', 'Stopped.');
   }
   l.onSummary = null;
@@ -667,7 +736,7 @@ async function runCompact() {
     await compact(chat, { end, l: live });
   } catch (err) {
     console.error(err);
-    if (err instanceof Stopped) loaded = null;
+    if (err instanceof Stopped && !isLms(model)) loaded = null;
     if (!(err instanceof Stopped && err.reason === 'user')) noteTurn(`Couldn't compact: ${err.message}`, 'err');
   } finally {
     live = null;
@@ -813,7 +882,8 @@ let reading = 0;       // files still being read
 
 const sizeLabel = (b) => (b < 1024 ? `${b} B` : b < 1048576 ? `${Math.round(b / 1024)} KB` : `${(b / 1048576).toFixed(1)} MB`);
 const canSend = () => !reading && (!!input.value.trim() || pending.length > 0);
-const tokenizer = () => loadTokenizer(model);
+// LM Studio's models are counted with Qwen's tokenizer: exact for Qwen models, close for others.
+const tokenizer = () => loadTokenizer(isLms(model) ? 'qwen' : model);
 
 async function pdfText(file) {
   const pdfjs = await import(`${PDFJS}/pdf.min.mjs`);
@@ -876,7 +946,7 @@ async function addFiles(list) {
       if (!tok) throw new Error("the model's tokenizer didn't load, so the file can't be measured.");
       const base = countTokens(tok, []);
       const others = pending.filter((f) => f !== ph && !f.loading).reduce((n, f) => n + f.tokens + 20, 0);
-      const room = CONTEXT_TOKENS - ANSWER_TOKENS - base - FILE_ROOM - others - 20;
+      const room = ctx() - ANSWER_TOKENS - base - FILE_ROOM - others - 20;
       if (room < 200) throw new Error(`No room left for ${file.name}: the attached files already fill the model's memory.`);
       const full = tok.encode(text).length;
       const fit = full > room ? cutToFit(tok, text, room) : { text, tokens: full };
@@ -961,19 +1031,19 @@ async function updateMeter() {
   const draft = input.value.trim(), ready = pending.filter((f) => !f.loading);
   const withDraft = !!(draft || ready.length) && !/^\/\w*$/.test(draft);
   if (withDraft) msgs.push(forModel({ role: 'user', content: draft, files: ready }));
-  const fit = fitMessages(tok, msgs, { system });
+  const fit = fitMessages(tok, msgs, { system, contextTokens: ctx() });
   const used = fit.tokens;
   const firstKept = upto + msgs.length - fit.messages.length;
 
-  $('mUsed').style.width = `${Math.min(100, (used / CONTEXT_TOKENS) * 100)}%`;
-  $('mAnswer').style.width = `${(ANSWER_TOKENS / CONTEXT_TOKENS) * 100}%`;
+  $('mUsed').style.width = `${Math.min(100, (used / ctx()) * 100)}%`;
+  $('mAnswer').style.width = `${(ANSWER_TOKENS / ctx()) * 100}%`;
   const pct = Math.round((used / fit.budget) * 100);
   const meter = $('meter');
   meter.hidden = false;
   meter.dataset.state = !fit.fits ? 'over' : fit.dropped ? 'full' : pct >= 75 ? 'high' : 'ok';
   $('meterText').textContent = !fit.fits
     ? `Too long: ${used.toLocaleString()} / ${fit.budget.toLocaleString()} tokens`
-    : `${used.toLocaleString()} / ${CONTEXT_TOKENS.toLocaleString()} tokens${fit.dropped ? ` · ${fit.dropped} older message${fit.dropped === 1 ? '' : 's'} left out` : ''}`;
+    : `${used.toLocaleString()} / ${ctx().toLocaleString()} tokens${fit.dropped ? ` · ${fit.dropped} older message${fit.dropped === 1 ? '' : 's'} left out` : ''}`;
 
   const fileTokens = [...(current?.messages ?? []).slice(firstKept), ...(withDraft ? [{ files: ready }] : [])]
     .flatMap((m) => m.files ?? []).reduce((n, f) => n + (f.tokens || 0), 0);
@@ -992,7 +1062,7 @@ async function updateMeter() {
   box.onchange = () => { localStorage.setItem(AUTO, box.checked ? 'on' : 'off'); updateMeter(); };
   auto.append(box, document.createTextNode(' Auto-compact when memory is full'));
   $('meterInfo').replaceChildren(
-    el('p', null, `The model keeps up to ${CONTEXT_TOKENS.toLocaleString()} tokens in mind at once (about ${(Math.round(CONTEXT_TOKENS * 0.75 / 100) * 100).toLocaleString()} words). The limit keeps a mid-range computer safe.`),
+    el('p', null, `The model keeps up to ${ctx().toLocaleString()} tokens in mind at once (about ${(Math.round(ctx() * 0.75 / 100) * 100).toLocaleString()} words). ${isLms(model) ? 'That is the context LM Studio loads it with.' : 'The limit keeps a mid-range computer safe.'}`),
     breakdown([
       ['Instructions', base],
       ...(sum ? [['Summary of earlier messages', sumTokens]] : []),
@@ -1046,3 +1116,4 @@ if (mobile()) $('app').classList.remove('side-shown');
   else { newChat({ url: false }); setUrl(null, false); } // a deleted chat's address: just drop it
 }
 setTimeout(maybeWarm, 300); // after the first paint
+refreshLms();

@@ -105,6 +105,13 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .pick-text small { font-size: 12px; color: var(--faint); }
 .pick-tick { color: var(--brass); visibility: hidden; }
 .pick[aria-checked="true"] .pick-tick { visibility: visible; }
+.pick-head {
+  margin: 4px 0 2px; padding: 10px 12px 6px; border-top: 1px solid var(--line);
+  font-size: 12.5px; font-weight: 600; letter-spacing: .07em; text-transform: uppercase; color: var(--brass);
+}
+.pick-head:first-child { margin-top: 0; border-top: 0; }
+.pick-note { margin: 0; padding: 4px 12px 10px; font-size: 13px; color: var(--muted); }
+.picker-menu { max-height: min(70vh, 560px); overflow-y: auto; }
 
 .status {
   margin-left: auto; display: inline-flex; align-items: center; gap: 8px; height: 30px; padding: 0 12px;
