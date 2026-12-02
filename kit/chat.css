@@ -297,3 +297,46 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
   display: flex; align-items: center; gap: 12px; font-size: 12.5px; color: var(--brass);
 }
 .ctx-cut::before, .ctx-cut::after { content: ""; flex: 1; height: 1px; background: rgba(211, 169, 97, .35); }
+
+/* ---------- compacting ---------- */
+.turn.summarised { opacity: .5; }
+.turn.summarised:hover { opacity: .8; }
+.summary-card { border: 1px solid rgba(211, 169, 97, .4); border-radius: 14px; background: rgba(211, 169, 97, .06); }
+.sum-head { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 4px; }
+.sum-toggle {
+  flex: 1; display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 8px; text-align: left;
+  background: none; border: 0; border-radius: 10px;
+}
+.sum-toggle svg { color: var(--brass); transition: transform .15s; }
+.sum-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.sum-toggle strong { font-weight: 500; }
+.sum-toggle span { font-size: 12.5px; color: var(--faint); }
+.sum-edit, .sum-save, .sum-cancel { height: 30px; padding: 0 12px; border-radius: 8px; font-size: 13px; background: none; border: 1px solid var(--line); color: var(--muted); }
+.sum-edit:hover, .sum-cancel:hover { color: var(--ink); background: var(--raise); }
+.sum-save { background: var(--brass); border-color: var(--brass); color: var(--on-brass); font-weight: 500; }
+.sum-body { padding: 0 16px 14px 36px; font-size: 14.5px; }
+.sum-form { padding: 0 14px 14px; }
+.sum-form p { margin: 0 0 8px; font-size: 13px; color: var(--muted); }
+.sum-input {
+  width: 100%; padding: 10px 12px; resize: vertical; background: var(--bg); color: var(--ink);
+  border: 1px solid var(--line); border-radius: 10px; font: 400 14px/1.55 var(--sans);
+}
+.sum-buttons { display: flex; gap: 8px; margin-top: 8px; }
+.turn.note.working .wait { padding: 4px 2px; }
+
+/* ---------- slash commands ---------- */
+.slash {
+  position: absolute; left: 24px; right: 24px; bottom: calc(100% - 4px); z-index: 6; list-style: none; margin: 0; padding: 6px;
+  background: var(--raise); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 18px 40px -14px rgba(5, 8, 7, .7);
+}
+.slash li { display: flex; align-items: baseline; gap: 12px; padding: 9px 12px; border-radius: 9px; cursor: pointer; }
+.slash li.on, .slash li:hover { background: var(--raise-2); }
+.slash strong { font: 500 14px var(--mono); color: var(--brass); }
+.slash span { font-size: 13.5px; color: var(--muted); }
+
+/* context panel actions */
+.meter-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.meter-btn { height: 32px; padding: 0 14px; border-radius: 8px; border: 0; background: var(--brass); color: var(--on-brass); font-size: 13px; font-weight: 500; }
+.meter-btn:disabled { background: var(--raise-2); color: var(--faint); cursor: default; }
+.meter-auto { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); cursor: pointer; }
+.meter-auto input { accent-color: var(--brass); width: 15px; height: 15px; }

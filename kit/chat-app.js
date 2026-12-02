@@ -2,11 +2,12 @@
 // recipes/chat.js inside a background worker under the safe-runner watchdog, so a heavy answer is
 // stopped and the model unloaded before it can freeze the computer.
 
-import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=8';
+import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=11';
 // The same chat.js the worker runs, here only for its tokenizer: counting what fits in the context.
-import { loadTokenizer, fitMessages, countTokens, CONTEXT_TOKENS, ANSWER_TOKENS } from '../recipes/chat.js?v=8';
+import { MODELS as REPOS, SYSTEM, loadTokenizer, fitMessages, countTokens, countSummaryPrompt, withSummary,
+  CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=11';
 
-const V = 8; // bump with the recipe, so browsers fetch the new chat.js (keep the two imports above in step)
+const V = 11; // bump with the recipe, so browsers fetch the new chat.js (keep the two imports above in step)
 const MODELS = {
   qwen: { name: 'Qwen2.5 0.5B', note: 'Best answers. Understands many languages.', size: { webgpu: '786 MB', wasm: '512 MB' } },
   smol: { name: 'SmolLM2 360M', note: 'Lightest, for weaker computers. English only.', size: { webgpu: '388 MB', wasm: '365 MB' } },
@@ -20,6 +21,8 @@ const SUGGEST = [
 ];
 const STORE = 'local-ai-chats';
 const PREFS = 'local-ai-chat-model';
+const AUTO = 'local-ai-chat-autocompact'; // 'off' turns auto-compact off
+const KEEP_RECENT = 2;                     // messages /compact leaves as they are
 
 const $ = (id) => document.getElementById(id);
 const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
@@ -78,6 +81,9 @@ try { chats = JSON.parse(localStorage.getItem(STORE)) || []; } catch {}
 let current = null;           // the open chat: { id, title, messages, updated }
 let model = MODELS[localStorage.getItem(PREFS)] ? localStorage.getItem(PREFS) : 'qwen';
 let loaded = null;            // { model, device } in the worker
+let warming = null;           // a background load started when the page opened: { model, promise }
+let answering = false;        // an answer is being written (the Stop button is showing)
+let cancelled = false;        // Stop was pressed while the answer waited for the model
 let live = null;              // the answer being written: { text, body, raf }
 const progress = {};
 
@@ -92,6 +98,7 @@ const save = () => {
 const runner = createSafeRunner(`recipes/chat.js?v=${V}` /* relative to the page */, {
   timeLimitMs: LIMIT.wasm,
   onProgress(e) {
+    if (e?.status === 'summary') { live?.onSummary?.(e.text ?? ''); return; }
     if (e?.status === 'token') {
       if (!live) return;
       live.text += e.text ?? '';
@@ -102,7 +109,12 @@ const runner = createSafeRunner(`recipes/chat.js?v=${V}` /* relative to the page
     progress[e.file] = e.progress;
     const vals = Object.values(progress);
     const pct = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
-    live.loading.textContent = `Downloading ${MODELS[model].name} — ${pct}%`;
+    // Transformers.js reports progress for files read from the browser's cache too, so say which.
+    const name = MODELS[model].name;
+    const weights = Object.keys(progress).some((f) => f.endsWith('.onnx')); // the big file, not just the small ones
+    live.loading.textContent = pct >= 100 && weights
+      ? `Starting ${name}…`
+      : live.cached ? `Loading ${name} from this browser — ${pct}%` : `Downloading ${name} (first time only) — ${pct}%`;
     live.bar.style.width = `${pct}%`;
   },
 });
@@ -110,6 +122,15 @@ const runner = createSafeRunner(`recipes/chat.js?v=${V}` /* relative to the page
 function setStatus(state, text) {
   $('status').dataset.state = state;
   $('statusText').textContent = text;
+}
+
+// Is this model's weights file already saved in the browser (Cache Storage, or IndexedDB on plain http)?
+async function isSaved(key) {
+  try {
+    const store = 'caches' in self && self.isSecureContext ? await caches.open('transformers-cache') : null;
+    if (!store) return false;
+    return (await store.keys()).some((r) => r.url.includes(`/${REPOS[key]}/`) && r.url.includes('/onnx/'));
+  } catch { return false; }
 }
 
 // ---------- picker ----------
@@ -133,6 +154,7 @@ function renderPicker() {
       closePicker();
       renderPicker();
       if (loaded && loaded.model !== key) setStatus('idle', 'Loads on next message');
+      maybeWarm();
       updateMeter();
       $('input').focus();
     };
@@ -142,7 +164,7 @@ function renderPicker() {
 function closePicker() { $('pickerMenu').hidden = true; $('pickerBtn').setAttribute('aria-expanded', 'false'); }
 $('pickerBtn').onclick = (e) => {
   e.stopPropagation();
-  if (runner.busy) return;
+  if (answering) return;
   const open = $('pickerMenu').hidden;
   $('pickerMenu').hidden = !open;
   $('pickerBtn').setAttribute('aria-expanded', String(open));
@@ -166,7 +188,7 @@ function renderHistory() {
     const open = el('button', 'h-open', c.title);
     open.type = 'button';
     open.title = c.title;
-    open.onclick = () => { if (runner.busy) runner.stop(); openChat(c); if (mobile()) closeSide(); };
+    open.onclick = () => { stopAnswer(); openChat(c); if (mobile()) closeSide(); };
     const del = el('button', 'h-del');
     del.type = 'button';
     del.setAttribute('aria-label', `Delete "${c.title}"`);
@@ -263,10 +285,13 @@ function paint(l) {
 function renderThread() {
   $('thread').replaceChildren();
   const msgs = current?.messages ?? [];
+  const upto = summaryOf(current)?.upto ?? 0;
   msgs.forEach((m, i) => {
     const t = m.role === 'user' ? userTurn(m.content, m.files) : assistantTurn(m.content, { time: m.time }).li;
     t.dataset.i = i;
+    t.classList.toggle('summarised', i < upto);
   });
+  renderSummaryCard();
   markLast();
   setEmpty();
   stick = true;
@@ -287,7 +312,7 @@ function setUrl(id, push = true) {
 }
 const chatFromUrl = () => chats.find((c) => c.id === decodeURIComponent(location.hash.slice(1))) ?? null;
 addEventListener('popstate', () => {
-  if (runner.busy) runner.stop();
+  stopAnswer();
   const c = chatFromUrl();
   if (c) openChat(c, { url: false }); else newChat({ url: false });
 });
@@ -308,36 +333,102 @@ function openChat(c, { url = true } = {}) {
   updateMeter();
 }
 
+// ---------- background start ----------
+// A reload empties memory, so the model has to be started again: read from the browser's storage
+// and set up on the GPU or CPU (about 4 s on a GPU, 45 s on a CPU). When the chosen model is
+// already saved, start that as soon as the page opens, so it's usually ready by the first message.
+// Never for a model that isn't saved: a first download only happens when someone sends.
+const label = (l) => `${MODELS[l.model].name} · ${l.device === 'webgpu' ? 'GPU' : 'CPU'}`;
+
+function warm(key) {
+  if (loaded?.model === key || warming || answering) return;
+  const promise = runner.call('load', { model: key }).then((r) => {
+    loaded = r;
+    runner.setTimeLimit(LIMIT[r.device] ?? LIMIT.wasm);
+    return r;
+  });
+  warming = { model: key, promise };
+  setStatus('busy', `Starting ${MODELS[key].name}…`);
+  promise
+    .then((r) => { if (!answering) setStatus('ready', label(r)); })
+    .catch((err) => { console.warn('Background start stopped:', err.message); if (!answering) setStatus('idle', 'Not loaded'); })
+    .finally(() => { warming = null; });
+}
+
+async function maybeWarm() {
+  if (location.protocol === 'file:' || loaded?.model === model || warming || answering) return;
+  if (await isSaved(model)) warm(model);
+}
+
+// Stop the answer being written. A background start on its own is left to finish.
+function stopAnswer() {
+  if (!answering) return;
+  cancelled = true;
+  runner.stop();
+}
+
 // ---------- sending ----------
-async function answer() {
-  const ui = assistantTurn(null);
-  ui.li.dataset.i = current.messages.length;
+// The "working" line: dots, a label, and a progress rail for loads.
+function waitBox() {
   const wait = el('div', 'wait');
   const loading = el('span', 'wait-text', '');
   const bar = el('i');
   const rail = el('span', 'rail');
   rail.append(bar);
-  wait.append(el('span', 'dots'), loading, rail);
   rail.hidden = true;
+  wait.append(el('span', 'dots'), loading, rail);
+  return { wait, loading, bar, rail };
+}
+
+// Make sure the chosen model is in the worker: wait for a background start, or load it.
+async function ensureModel(l) {
+  if (warming) { // the page started loading a model when it opened: let that finish first
+    l.cached = true; // only saved models are started in the background
+    l.loading.textContent = `Starting ${MODELS[warming.model].name}…`;
+    setStatus('busy', 'Starting…');
+    await warming.promise.catch(() => {});
+    if (cancelled) throw new Stopped('user', 'Stopped.');
+  }
+  if (loaded?.model !== model) {
+    for (const k in progress) delete progress[k];
+    l.cached = await isSaved(model);
+    l.loading.textContent = `Loading ${MODELS[model].name}${l.cached ? ' from this browser' : ''}…`;
+    l.rail.hidden = false;
+    setStatus('busy', 'Loading…');
+    loaded = await runner.call('load', { model });
+    runner.setTimeLimit(LIMIT[loaded.device] ?? LIMIT.wasm);
+    l.rail.hidden = true;
+  }
+}
+
+async function answer() {
+  const ui = assistantTurn(null);
+  ui.li.dataset.i = current.messages.length;
+  const { wait, loading, bar, rail } = waitBox();
   ui.col.prepend(wait);
-  live = { text: '', body: ui.body, wait, loading, bar, raf: null };
+  live = { text: '', body: ui.body, wait, loading, bar, rail, raf: null };
   toBottom(true);
   busy(true);
+  cancelled = false;
   const chat = current;
   try {
-    if (loaded?.model !== model) {
-      for (const k in progress) delete progress[k];
-      loading.textContent = `Loading ${MODELS[model].name}…`;
-      rail.hidden = false;
-      setStatus('busy', 'Loading…');
-      loaded = await runner.call('load', { model });
-      runner.setTimeLimit(LIMIT[loaded.device] ?? LIMIT.wasm);
-      rail.hidden = true;
+    await ensureModel(live);
+    // Auto-compact: when the chat no longer fits, summarise its older part instead of forgetting it.
+    if (autoCompact()) {
+      const tok = await tokenizer();
+      const fit = fitMessages(tok, liveMessages(chat).map(forModel), { system: systemFor(chat) });
+      const end = chat.messages.length - (KEEP_RECENT + 1); // the last exchange and the new question stay
+      if (fit.dropped && end - (summaryOf(chat)?.upto ?? 0) >= 2) {
+        loading.textContent = 'Memory is full: summarising earlier messages…';
+        setStatus('busy', 'Compacting…');
+        await compact(chat, { end, l: live, tok });
+        if (chat === current) { renderThread(); ui.li.dataset.i = chat.messages.length; $('thread').append(ui.li); toBottom(true); }
+      }
     }
     loading.textContent = '';
     setStatus('busy', loaded.device === 'webgpu' ? 'Writing · GPU' : 'Writing · CPU');
     const t0 = performance.now();
-    const text = await runner.call('reply', chat.messages.map(forModel), { model });
+    const text = await runner.call('reply', liveMessages(chat).map(forModel), { model, system: systemFor(chat) });
     const time = `${((performance.now() - t0) / 1000).toFixed(1)} s`;
     chat.messages.push({ role: 'assistant', content: text || '(No answer.)', time });
     if (chat === current) {
@@ -367,7 +458,7 @@ async function answer() {
     markLast();
     busy(false);
     updateMeter();
-    setStatus(loaded ? 'ready' : 'idle', loaded ? (loaded.device === 'webgpu' ? `${MODELS[loaded.model].name} · GPU` : `${MODELS[loaded.model].name} · CPU`) : 'Not loaded');
+    setStatus(loaded ? 'ready' : 'idle', loaded ? label(loaded) : 'Not loaded');
     toBottom();
   }
 }
@@ -375,7 +466,7 @@ async function answer() {
 // Returns false when the message wasn't sent (too long, or busy), so the composer keeps it.
 async function send(text, files = []) {
   text = text.trim();
-  if ((!text && !files.length) || runner.busy || reading) return false;
+  if ((!text && !files.length) || answering || reading) return false;
   const msg = { role: 'user', content: text };
   if (files.length) msg.files = files.map(({ name, size, text: t, tokens, cut, pages }) => ({ name, size, text: t, tokens, cut, pages }));
   const tok = await tokenizer().catch(() => null);
@@ -403,7 +494,7 @@ async function send(text, files = []) {
 }
 
 async function regenerate() {
-  if (runner.busy || !current) return;
+  if (answering || !current) return;
   const msgs = current.messages;
   if (msgs.at(-1)?.role !== 'assistant') return;
   msgs.pop();
@@ -414,6 +505,7 @@ async function regenerate() {
 }
 
 function busy(on) {
+  answering = on;
   $('composer').classList.toggle('busy', on);
   $('send').setAttribute('aria-label', on ? 'Stop' : 'Send');
   $('send').disabled = !on && !canSend();
@@ -423,14 +515,16 @@ function busy(on) {
 // ---------- composer ----------
 const input = $('input');
 const grow = () => { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 220)}px`; };
-input.addEventListener('input', () => { grow(); if (!runner.busy) $('send').disabled = !canSend(); meterSoon(); });
+input.addEventListener('input', () => { grow(); if (!answering) $('send').disabled = !canSend(); meterSoon(); showSlash(); });
 input.addEventListener('keydown', (e) => {
+  if (slashKeys(e)) return;
   if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('composer').requestSubmit(); }
 });
 $('composer').onsubmit = async (e) => {
   e.preventDefault();
-  if (runner.busy) { runner.stop(); return; }
+  if (answering) { stopAnswer(); return; }
   if (!canSend()) return;
+  if (runCommand(input.value.trim())) return;
   const text = input.value, files = pending;
   input.value = '';
   pending = [];
@@ -445,7 +539,7 @@ $('composer').onsubmit = async (e) => {
     $('send').disabled = !canSend();
   }
 };
-$('newChat').onclick = () => { if (runner.busy) runner.stop(); newChat(); if (mobile()) closeSide(); };
+$('newChat').onclick = () => { stopAnswer(); newChat(); if (mobile()) closeSide(); };
 
 for (const s of SUGGEST) {
   const b = el('button', 'chip', s);
@@ -474,6 +568,206 @@ function copyText(text) {
   ta.remove();
   return Promise.resolve();
 }
+
+// ---------- compacting ----------
+// /compact (or auto-compact when the chat fills up) has the model rewrite the older messages as a
+// short summary. The messages stay on screen and saved; the model is sent the summary instead of
+// them, plus the recent messages in full. The summary shows as a card in the chat, and can be edited.
+const autoCompact = () => localStorage.getItem(AUTO) !== 'off';
+const summaryOf = (c) => (c?.summary && c.summary.upto <= c.messages.length ? c.summary : null);
+const systemFor = (c) => withSummary(SYSTEM, summaryOf(c)?.text);
+const liveMessages = (c) => (c?.messages ?? []).slice(summaryOf(c)?.upto ?? 0);
+
+// One message as transcript text for the summary.
+function lineOf(m) {
+  const files = (m.files ?? []).map((f) => `[shared file ${f.name}${f.cut ? ', first part only' : ''}]\n${f.text}\n[end of ${f.name}]\n`).join('');
+  return `${m.role === 'user' ? 'User' : 'Assistant'}: ${files}${m.content}`;
+}
+
+// Summarise chat.messages[upto, end) into chat.summary, a part at a time when it's long.
+async function compact(chat, { end, l, tok }) {
+  tok ??= await tokenizer();
+  const start = summaryOf(chat)?.upto ?? 0;
+  let previous = summaryOf(chat)?.text ?? '';
+  let i = start;
+  while (i < end) {
+    const room = CONTEXT_TOKENS - SUMMARY_TOKENS - countSummaryPrompt(tok, '', previous) - 40;
+    if (room < 150) throw new Error('The summary so far is too long to add to. Edit it shorter, or start a new chat.');
+    const lines = [];
+    let used = 0;
+    while (i < end) {
+      let line = lineOf(chat.messages[i]);
+      let n = tok.encode(line).length + 2;
+      if (n > room && !lines.length) { line = `${cutToFit(tok, line, room - 12).text} […]`; n = room; }
+      if (used + n > room) break;
+      lines.push(line);
+      used += n;
+      i++;
+    }
+    const part = `Summarising messages ${start + 1}–${i} of ${chat.messages.length}`;
+    let words = 0;
+    l.loading.textContent = `${part}…`;
+    l.onSummary = (t) => { words += t.split(/\s+/).filter(Boolean).length; l.loading.textContent = `${part}: ${words} words written`; };
+    previous = await runner.call('summarize', lines.join('\n\n'), { model, previous });
+    if (cancelled) throw new Stopped('user', 'Stopped.');
+  }
+  l.onSummary = null;
+  chat.summary = { text: previous, upto: end, tokens: tok.encode(previous).length, at: Date.now() };
+  chat.updated = Date.now();
+  save();
+}
+
+// /compact: summarise everything but the last exchange.
+async function runCompact() {
+  if (answering) return;
+  const chat = current;
+  const start = summaryOf(chat)?.upto ?? 0, end = (chat?.messages.length ?? 0) - KEEP_RECENT;
+  if (!chat || end - start < 2) {
+    noteTurn(start ? 'Nothing new to compact: the summary already covers everything but the last exchange.' : 'Nothing to compact yet: the chat is still short.');
+    return;
+  }
+  const li = el('li', 'turn note working');
+  const box = waitBox();
+  li.append(box.wait);
+  $('thread').append(li);
+  toBottom(true);
+  live = { text: '', body: el('div'), ...box, raf: null };
+  busy(true);
+  cancelled = false;
+  try {
+    await ensureModel(live);
+    setStatus('busy', 'Compacting…');
+    await compact(chat, { end, l: live });
+  } catch (err) {
+    console.error(err);
+    if (err instanceof Stopped) loaded = null;
+    if (!(err instanceof Stopped && err.reason === 'user')) noteTurn(`Couldn't compact: ${err.message}`, 'err');
+  } finally {
+    live = null;
+    li.remove();
+    busy(false);
+    if (chat === current) { renderThread(); $('thread').querySelector('.summary-card')?.scrollIntoView({ block: 'nearest' }); }
+    updateMeter();
+    setStatus(loaded ? 'ready' : 'idle', loaded ? label(loaded) : 'Not loaded');
+  }
+}
+
+function renderSummaryCard() {
+  $('thread').querySelector('.summary-card')?.remove();
+  const s = summaryOf(current);
+  if (!s) return;
+  const li = el('li', 'turn summary-card');
+  const head = el('div', 'sum-head');
+  const toggle = el('button', 'sum-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>';
+  toggle.append(el('strong', null, 'Earlier messages summarised'),
+    el('span', null, `${s.upto} message${s.upto === 1 ? '' : 's'} · ${s.tokens.toLocaleString()} tokens${s.edited ? ' · edited' : ''}`));
+  const edit = el('button', 'sum-edit', 'Edit');
+  edit.type = 'button';
+  head.append(toggle, edit);
+  const body = el('div', 'sum-body md');
+  body.innerHTML = markdown(s.text);
+  body.hidden = true;
+  li.append(head, body);
+  toggle.onclick = () => {
+    body.hidden = !body.hidden;
+    toggle.setAttribute('aria-expanded', String(!body.hidden));
+  };
+  edit.onclick = () => {
+    if (answering) return;
+    const ta = el('textarea', 'sum-input');
+    ta.value = s.text;
+    ta.rows = Math.min(14, s.text.split('\n').length + 2);
+    const saveBtn = el('button', 'sum-save', 'Save');
+    const cancel = el('button', 'sum-cancel', 'Cancel');
+    saveBtn.type = cancel.type = 'button';
+    const form = el('div', 'sum-form');
+    form.append(el('p', null, 'The model sees this instead of the messages above. Fix anything it got wrong, or add what it should remember.'), ta, el('div', 'sum-buttons', saveBtn, cancel));
+    body.replaceWith(form);
+    edit.hidden = true;
+    ta.focus();
+    cancel.onclick = renderSummaryCard;
+    saveBtn.onclick = async () => {
+      const text = ta.value.trim();
+      if (!text) { delete current.summary; }
+      else {
+        s.text = text;
+        s.edited = true;
+        try { s.tokens = (await tokenizer()).encode(text).length; } catch {}
+      }
+      save();
+      renderThread();
+      updateMeter();
+    };
+  };
+  const at = $('thread').querySelector(`.turn[data-i="${s.upto}"]`);
+  if (at) at.before(li); else $('thread').append(li);
+}
+
+// ---------- slash commands ----------
+const COMMANDS = [
+  { name: '/compact', hint: "Summarise older messages to free up the model's memory", run: runCompact },
+  { name: '/new', hint: 'Start a new chat', run: () => newChat() },
+];
+let slashIndex = 0;
+
+function slashMatches() {
+  const v = input.value;
+  if (!/^\/\w*$/.test(v) || pending.length) return [];
+  return COMMANDS.filter((c) => c.name.startsWith(v.toLowerCase()));
+}
+
+function showSlash() {
+  const list = $('slash');
+  const found = slashMatches();
+  list.hidden = !found.length;
+  if (!found.length) return;
+  slashIndex = Math.min(slashIndex, found.length - 1);
+  list.replaceChildren(...found.map((c, i) => {
+    const li = el('li', i === slashIndex ? 'on' : '');
+    li.setAttribute('role', 'option');
+    li.setAttribute('aria-selected', String(i === slashIndex));
+    li.append(el('strong', null, c.name), el('span', null, c.hint));
+    li.onmousedown = (e) => { e.preventDefault(); pick(c); };
+    return li;
+  }));
+}
+
+function pick(c) {
+  input.value = '';
+  grow();
+  $('slash').hidden = true;
+  $('send').disabled = !canSend();
+  updateMeter();
+  c.run();
+}
+
+// Enter / Tab / arrows while the command list is open. Returns true when it handled the key.
+function slashKeys(e) {
+  const found = $('slash').hidden ? [] : slashMatches();
+  if (!found.length) return false;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    slashIndex = (slashIndex + (e.key === 'ArrowDown' ? 1 : found.length - 1)) % found.length;
+    showSlash();
+    return true;
+  }
+  if (e.key === 'Tab') { e.preventDefault(); input.value = found[slashIndex].name; showSlash(); return true; }
+  if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); pick(found[slashIndex]); return true; }
+  if (e.key === 'Escape') { $('slash').hidden = true; return true; }
+  return false;
+}
+
+// A typed command, sent with Enter or the send button.
+function runCommand(text) {
+  const c = COMMANDS.find((x) => x.name === text.toLowerCase());
+  if (!c || pending.length) return false;
+  pick(c);
+  return true;
+}
+input.addEventListener('blur', () => { setTimeout(() => { $('slash').hidden = true; }, 100); });
 
 // ---------- files ----------
 // What the model is sent for a message: its files' text first, then what was typed.
@@ -540,7 +834,7 @@ function cutToFit(tok, text, room) {
 
 async function addFiles(list) {
   const files = [...list];
-  if (!files.length || runner.busy) return;
+  if (!files.length || answering) return;
   reading += files.length;
   $('send').disabled = true;
   const placeholders = files.map((f) => ({ name: f.name, size: f.size, loading: true }));
@@ -568,7 +862,7 @@ async function addFiles(list) {
       renderAttached();
     }
   }
-  $('send').disabled = runner.busy ? false : !canSend();
+  $('send').disabled = answering ? false : !canSend();
   updateMeter();
   input.focus();
 }
@@ -600,7 +894,7 @@ function renderAttached() {
   ul.replaceChildren(...pending.map((f) => fileChip(f, f.loading ? null : () => {
     pending = pending.filter((x) => x !== f);
     renderAttached();
-    $('send').disabled = !runner.busy && !canSend();
+    $('send').disabled = !answering && !canSend();
     updateMeter();
   })));
   ul.hidden = !pending.length;
@@ -634,13 +928,14 @@ async function updateMeter() {
   let tok;
   try { tok = await tokenizer(); } catch { $('meter').hidden = true; return; }
   if (run !== meterRun) return;
-  const msgs = (current?.messages ?? []).map(forModel);
+  const sum = summaryOf(current), upto = sum?.upto ?? 0, system = systemFor(current);
+  const msgs = liveMessages(current).map(forModel);
   const draft = input.value.trim(), ready = pending.filter((f) => !f.loading);
-  const withDraft = !!(draft || ready.length);
+  const withDraft = !!(draft || ready.length) && !/^\/\w*$/.test(draft);
   if (withDraft) msgs.push(forModel({ role: 'user', content: draft, files: ready }));
-  const fit = fitMessages(tok, msgs);
+  const fit = fitMessages(tok, msgs, { system });
   const used = fit.tokens;
-  const firstKept = msgs.length - fit.messages.length;
+  const firstKept = upto + msgs.length - fit.messages.length;
 
   $('mUsed').style.width = `${Math.min(100, (used / CONTEXT_TOKENS) * 100)}%`;
   $('mAnswer').style.width = `${(ANSWER_TOKENS / CONTEXT_TOKENS) * 100}%`;
@@ -655,23 +950,40 @@ async function updateMeter() {
   const fileTokens = [...(current?.messages ?? []).slice(firstKept), ...(withDraft ? [{ files: ready }] : [])]
     .flatMap((m) => m.files ?? []).reduce((n, f) => n + (f.tokens || 0), 0);
   const base = countTokens(tok, []);
+  const sumTokens = countTokens(tok, [], { system }) - base;
+  const compactable = (current?.messages.length ?? 0) - KEEP_RECENT - upto >= 2;
+  const now = el('button', 'meter-btn', 'Compact now');
+  now.type = 'button';
+  now.disabled = !compactable || answering;
+  now.title = compactable ? 'Summarise the older messages to free up memory (/compact)' : 'The chat is still too short to compact.';
+  now.onclick = () => { $('meterInfo').hidden = true; runCompact(); };
+  const auto = el('label', 'meter-auto');
+  const box = el('input');
+  box.type = 'checkbox';
+  box.checked = autoCompact();
+  box.onchange = () => { localStorage.setItem(AUTO, box.checked ? 'on' : 'off'); updateMeter(); };
+  auto.append(box, document.createTextNode(' Auto-compact when memory is full'));
   $('meterInfo').replaceChildren(
     el('p', null, `The model keeps up to ${CONTEXT_TOKENS.toLocaleString()} tokens in mind at once (about ${(Math.round(CONTEXT_TOKENS * 0.75 / 100) * 100).toLocaleString()} words). The limit keeps a mid-range computer safe.`),
     breakdown([
       ['Instructions', base],
-      ['Chat', Math.max(0, used - base - fileTokens)],
+      ...(sum ? [['Summary of earlier messages', sumTokens]] : []),
+      ['Chat', Math.max(0, used - base - sumTokens - fileTokens)],
       ['Attached files', fileTokens],
       ['Kept for the answer', ANSWER_TOKENS],
       ['Free', Math.max(0, fit.budget - used)],
     ]),
     el('p', null, fit.dropped
-      ? `This chat is longer than that, so its ${fit.dropped} oldest message${fit.dropped === 1 ? ' is' : 's are'} no longer sent. The line in the chat shows where the model's memory starts. Start a new chat for a fresh start.`
-      : 'When a chat grows past the limit, the oldest messages are left out first.'),
+      ? `This chat is longer than that, so ${fit.dropped} older message${fit.dropped === 1 ? ' is' : 's are'} no longer sent. ${autoCompact() ? 'The next message summarises them first.' : 'Compact now to keep them as a summary.'}`
+      : autoCompact()
+        ? 'When the chat fills up, its older messages are summarised automatically. Type /compact to do it now.'
+        : 'When the chat fills up, its oldest messages are left out. Type /compact to summarise them instead.'),
+    el('div', 'meter-actions', now, auto),
   );
 
   // the "memory starts here" line
   $('thread').querySelector('.ctx-cut')?.remove();
-  if (fit.dropped && current?.messages.length) {
+  if (fit.dropped && current?.messages.length && firstKept > upto) {
     const line = el('li', 'ctx-cut', firstKept >= current.messages.length
       ? 'The model no longer sees any message above. Only your next message fits.'
       : 'Messages above this line are no longer sent to the model.');
@@ -705,3 +1017,4 @@ if (mobile()) $('app').classList.remove('side-shown');
   if (c) openChat(c, { url: false });
   else { newChat({ url: false }); setUrl(null, false); } // a deleted chat's address: just drop it
 }
+setTimeout(maybeWarm, 300); // after the first paint

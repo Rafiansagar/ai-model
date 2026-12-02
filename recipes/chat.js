@@ -95,3 +95,58 @@ export async function reply(messages, { model = 'qwen', system = SYSTEM, maxToke
   });
   return out[0].generated_text.at(-1).content.trim();
 }
+
+// ---------- compacting ----------
+// Shrink a long chat: the model rewrites its older messages as a short summary, which then rides
+// along in the system prompt instead of the messages themselves. A small model's summary loses
+// detail and can add things, so show it to the person and let them correct it.
+export const SUMMARY_TOKENS = 260;
+const SUMMARY_SYSTEM = 'You write accurate, short summaries of conversations. Never add anything that was not said.';
+
+function summaryMessages(transcript, previous) {
+  const prompt = (previous ? `Summary so far:\n${previous}\n\n` : '')
+    + `Conversation${previous ? ' since then' : ''}:\n${transcript}\n\n`
+    + 'Write one summary of the whole conversation as short bullet points, under 150 words. '
+    + 'Keep names, numbers, dates, decisions, open questions and the key facts from shared files. Only include what was actually said.';
+  return [{ role: 'system', content: SUMMARY_SYSTEM }, { role: 'user', content: prompt }];
+}
+
+// Tokens a summarize() call takes before its answer, so callers can split a long chat into parts.
+export function countSummaryPrompt(tokenizer, transcript, previous = '') {
+  return tokenizer.apply_chat_template(summaryMessages(transcript, previous),
+    { tokenize: true, add_generation_prompt: true, return_tensor: false }).length;
+}
+
+// The system prompt with a summary of the earlier conversation in it.
+export function withSummary(system, summary) {
+  return summary ? `${system}\n\nSummary of the earlier part of this conversation (those messages are no longer shown to you):\n${summary}` : system;
+}
+
+// Summarise a transcript ("User: …\n\nAssistant: …"), folding in the summary so far.
+// onProgress gets { status: 'summary', text } as the summary is written.
+export async function summarize(transcript, { model = 'qwen', previous = '', onProgress } = {}) {
+  await load({ model, onProgress });
+  const messages = summaryMessages(transcript, previous);
+  const n = countSummaryPrompt(chat.tokenizer, transcript, previous);
+  if (n + SUMMARY_TOKENS > CONTEXT_TOKENS) throw new Error(`Too much to summarise at once: ${n} tokens.`);
+  const streamer = new TextStreamer(chat.tokenizer, {
+    skip_prompt: true,
+    skip_special_tokens: true,
+    callback_function: (text) => onProgress?.({ status: 'summary', text }),
+  });
+  // Small models can get stuck repeating a line; tidySummary() drops the repeats. No stronger penalty:
+  // penalties also count the conversation being summarised, so they stop the model copying names,
+  // phone numbers and prices exactly (Qwen reads numbers one digit at a time).
+  const out = await chat(messages, { max_new_tokens: SUMMARY_TOKENS, do_sample: false, repetition_penalty: 1.05, streamer });
+  return tidySummary(out[0].generated_text.at(-1).content, chat.tokenizer);
+}
+
+// Drop repeated lines, and a last line cut off by the length limit.
+function tidySummary(text, tokenizer) {
+  let lines = text.trim().split('\n').map((l) => l.trimEnd()).filter(Boolean);
+  const seen = new Set();
+  lines = lines.filter((l) => { const k = l.replace(/^[-*•\d.)\s]+/, '').toLowerCase(); if (seen.has(k)) return false; seen.add(k); return true; });
+  const hitLimit = tokenizer.encode(text).length >= SUMMARY_TOKENS - 2;
+  if (hitLimit && lines.length > 1 && !/[.!?)]$/.test(lines.at(-1))) lines.pop();
+  return lines.join('\n');
+}
