@@ -55,7 +55,7 @@ function markdown(src) {
       flushPara(); flushList();
       const code = [];
       while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
-      out.push(`<div class="code"><div class="code-bar"><span>${esc(fence[1] || 'code')}</span><button type="button" class="code-copy">Copy</button></div><pre><code>${esc(code.join('\n'))}</code></pre></div>`);
+      out.push(`<div class="code"><div class="code-bar"><span>${esc(fence[1] || 'code')}</span><button type="button" class="code-copy">Copy</button></div><pre><code data-lang="${esc(fence[1].toLowerCase())}">${esc(code.join('\n'))}</code></pre></div>`);
       continue;
     }
     const head = line.match(/^(#{1,4})\s+(.*)/);
@@ -73,6 +73,30 @@ function markdown(src) {
   }
   flushPara(); flushList();
   return out.join('');
+}
+
+// ---------- code colours ----------
+// highlight.js (the build with the common languages, ~130 KB), loaded the first time code shows up.
+// Its output is escaped HTML, so it's as safe as the plain text it replaces.
+const HLJS = 'https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.11.1/es/highlight.min.js';
+const LANG_ALIAS = { html: 'xml', htm: 'xml', svg: 'xml', vue: 'xml', sh: 'bash', shell: 'bash', zsh: 'bash', ps: 'powershell', ps1: 'powershell', py: 'python', js: 'javascript', jsx: 'javascript', ts: 'typescript', tsx: 'typescript', yml: 'yaml', md: 'markdown', 'c++': 'cpp', cs: 'csharp' };
+let hljsP = null;
+async function colorize(root) {
+  const blocks = [...root.querySelectorAll('pre code:not(.hljs)')];
+  if (!blocks.length) return;
+  let hljs;
+  try { hljs = await (hljsP ??= import(HLJS).then((m) => m.default)); } catch { hljsP = null; return; } // offline: stay plain
+  for (const code of blocks) {
+    if (!code.isConnected || code.classList.contains('hljs')) continue;
+    const want = LANG_ALIAS[code.dataset.lang] ?? code.dataset.lang;
+    const res = want && hljs.getLanguage(want)
+      ? hljs.highlight(code.textContent, { language: want, ignoreIllegals: true })
+      : hljs.highlightAuto(code.textContent);
+    code.innerHTML = res.value;
+    code.classList.add('hljs');
+    const tag = code.closest('.code')?.querySelector('.code-bar span');
+    if (tag && (!code.dataset.lang || code.dataset.lang === 'code') && res.language) tag.textContent = res.language;
+  }
 }
 
 // ---------- state ----------
@@ -292,6 +316,7 @@ function renderThread() {
     t.classList.toggle('summarised', i < upto);
   });
   renderSummaryCard();
+  colorize($('thread'));
   markLast();
   setEmpty();
   stick = true;
@@ -433,6 +458,7 @@ async function answer() {
     chat.messages.push({ role: 'assistant', content: text || '(No answer.)', time });
     if (chat === current) {
       ui.body.innerHTML = markdown(text || '(No answer.)');
+      colorize(ui.body);
       addTools({ tools: ui.tools, text, time });
     }
   } catch (err) {
@@ -441,6 +467,7 @@ async function answer() {
     if (partial) {
       chat.messages.push({ role: 'assistant', content: partial });
       addTools({ tools: ui.tools, text: partial });
+      colorize(ui.body);
     } else ui.li.remove();
     if (err instanceof Stopped) loaded = null;
     if (!(err instanceof Stopped && err.reason === 'user')) {
@@ -669,6 +696,7 @@ function renderSummaryCard() {
   head.append(toggle, edit);
   const body = el('div', 'sum-body md');
   body.innerHTML = markdown(s.text);
+  colorize(body);
   body.hidden = true;
   li.append(head, body);
   toggle.onclick = () => {

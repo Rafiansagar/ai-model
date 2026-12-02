@@ -340,3 +340,24 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .meter-btn:disabled { background: var(--raise-2); color: var(--faint); cursor: default; }
 .meter-auto { display: flex; align-items: center; gap: 6px; font-size: 13px; color: var(--ink); cursor: pointer; }
 .meter-auto input { accent-color: var(--brass); width: 15px; height: 15px; }
+
+/* ---------- code colours (highlight.js classes, in the chat's palette) ---------- */
+.md pre code.hljs { color: #d9ded8; }
+.hljs-comment, .hljs-quote { color: #7d8f88; font-style: italic; }
+.hljs-keyword, .hljs-selector-tag, .hljs-literal, .hljs-doctag, .hljs-meta .hljs-keyword { color: #e9a15f; }
+.hljs-string, .hljs-regexp, .hljs-addition, .hljs-meta .hljs-string { color: #a6d189; }
+.hljs-number, .hljs-symbol, .hljs-bullet { color: #ef9f76; }
+.hljs-title, .hljs-title.function_, .hljs-section { color: #8caaee; }
+.hljs-title.class_, .hljs-type, .hljs-built_in, .hljs-class .hljs-title { color: #e5c890; }
+.hljs-variable, .hljs-template-variable, .hljs-params { color: #ea999c; }
+.hljs-attr, .hljs-attribute, .hljs-property { color: #99d1db; }
+.hljs-tag, .hljs-name, .hljs-selector-id, .hljs-selector-class { color: #81c8be; }
+.hljs-meta, .hljs-subst, .hljs-operator, .hljs-punctuation { color: #b5bfb9; }
+.hljs-deletion { color: #e78284; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 600; }
+
+/* slimmer scrollbar under long code lines */
+.md pre { scrollbar-width: thin; scrollbar-color: var(--line) transparent; }
+.md pre::-webkit-scrollbar { height: 8px; }
+.md pre::-webkit-scrollbar-thumb { background: var(--line); border-radius: 4px; }
