@@ -7,7 +7,7 @@ import { useIndexedDBCacheOnPlainHttp } from './http-cache.js';
 let recipe = null;
 
 self.onmessage = async ({ data: { id, recipe: url, fn, args = [] } }) => {
-  const beat = (p) => self.postMessage({ id, type: 'beat', p: p && { status: p.status, file: p.file, progress: p.progress } });
+  const beat = (p) => self.postMessage({ id, type: 'beat', p: p && { status: p.status, file: p.file, progress: p.progress, text: p.text } });
   try {
     if (!recipe) {
       await useIndexedDBCacheOnPlainHttp(); // so plain-http addresses keep the model too

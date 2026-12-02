@@ -1,0 +1,707 @@
+// The chat app (chat.html): conversation, chat history, model picker. The model itself runs in
+// recipes/chat.js inside a background worker under the safe-runner watchdog, so a heavy answer is
+// stopped and the model unloaded before it can freeze the computer.
+
+import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=8';
+// The same chat.js the worker runs, here only for its tokenizer: counting what fits in the context.
+import { loadTokenizer, fitMessages, countTokens, CONTEXT_TOKENS, ANSWER_TOKENS } from '../recipes/chat.js?v=8';
+
+const V = 8; // bump with the recipe, so browsers fetch the new chat.js (keep the two imports above in step)
+const MODELS = {
+  qwen: { name: 'Qwen2.5 0.5B', note: 'Best answers. Understands many languages.', size: { webgpu: '786 MB', wasm: '512 MB' } },
+  smol: { name: 'SmolLM2 360M', note: 'Lightest, for weaker computers. English only.', size: { webgpu: '388 MB', wasm: '365 MB' } },
+};
+const LIMIT = { webgpu: 120_000, wasm: 240_000 }; // one answer
+const SUGGEST = [
+  'Explain what a WordPress plugin is',
+  'Give me 3 tips to make a website faster',
+  'Write a short product description for a coffee mug',
+  'What does HTTPS do, in simple words?',
+];
+const STORE = 'local-ai-chats';
+const PREFS = 'local-ai-chat-model';
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const ICON = {
+  copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
+  check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>',
+  again: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>',
+  trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>',
+  file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
+  x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>',
+  mark: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.9 5.6L19.5 10l-5.6 1.9L12 17.5l-1.9-5.6L4.5 10l5.6-1.4z"/></svg>',
+};
+
+// ---------- markdown, small and safe: everything is escaped first ----------
+const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const inline = (s) => esc(s)
+  .replace(/`([^`\n]+)`/g, '<code>$1</code>')
+  .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+  .replace(/(^|[^*\w])\*([^*\n]+)\*(?!\w)/g, '$1<em>$2</em>');
+function markdown(src) {
+  const lines = src.replace(/\r/g, '').split('\n');
+  const out = [];
+  let para = [], list = null;
+  const flushPara = () => { if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`); para = []; };
+  const flushList = () => { if (list) out.push(`<${list.tag}>${list.items.map((i) => `<li>${inline(i)}</li>`).join('')}</${list.tag}>`); list = null; };
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const fence = line.match(/^\s*```\s*([\w+-]*)/);
+    if (fence) {
+      flushPara(); flushList();
+      const code = [];
+      while (++i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i]);
+      out.push(`<div class="code"><div class="code-bar"><span>${esc(fence[1] || 'code')}</span><button type="button" class="code-copy">Copy</button></div><pre><code>${esc(code.join('\n'))}</code></pre></div>`);
+      continue;
+    }
+    const head = line.match(/^(#{1,4})\s+(.*)/);
+    const ul = line.match(/^\s*[-*•]\s+(.*)/);
+    const ol = line.match(/^\s*\d+[.)]\s+(.*)/);
+    if (!line.trim()) { flushPara(); flushList(); }
+    else if (head) { flushPara(); flushList(); out.push(`<h${Math.min(head[1].length + 2, 6)}>${inline(head[2])}</h${Math.min(head[1].length + 2, 6)}>`); }
+    else if (ul || ol) {
+      flushPara();
+      const tag = ul ? 'ul' : 'ol';
+      if (list?.tag !== tag) { flushList(); list = { tag, items: [] }; }
+      list.items.push((ul || ol)[1]);
+    } else if (list && /^\s{2,}\S/.test(line)) list.items[list.items.length - 1] += ` ${line.trim()}`;
+    else { flushList(); para.push(line); }
+  }
+  flushPara(); flushList();
+  return out.join('');
+}
+
+// ---------- state ----------
+let chats = [];
+try { chats = JSON.parse(localStorage.getItem(STORE)) || []; } catch {}
+let current = null;           // the open chat: { id, title, messages, updated }
+let model = MODELS[localStorage.getItem(PREFS)] ? localStorage.getItem(PREFS) : 'qwen';
+let loaded = null;            // { model, device } in the worker
+let live = null;              // the answer being written: { text, body, raf }
+const progress = {};
+
+// Keep the newest chats that fit in localStorage (attached files make chats big).
+const save = () => {
+  for (let n = 50; n > 0; n -= 5) {
+    try { localStorage.setItem(STORE, JSON.stringify(chats.slice(0, n))); return; } catch {}
+  }
+};
+
+// ---------- the model runner ----------
+const runner = createSafeRunner(`recipes/chat.js?v=${V}` /* relative to the page */, {
+  timeLimitMs: LIMIT.wasm,
+  onProgress(e) {
+    if (e?.status === 'token') {
+      if (!live) return;
+      live.text += e.text ?? '';
+      live.raf ??= requestAnimationFrame(() => { live && (live.raf = null, paint(live)); });
+      return;
+    }
+    if (e?.status !== 'progress' || !e.file || !live) return;
+    progress[e.file] = e.progress;
+    const vals = Object.values(progress);
+    const pct = Math.round(vals.reduce((a, b) => a + b, 0) / vals.length);
+    live.loading.textContent = `Downloading ${MODELS[model].name} — ${pct}%`;
+    live.bar.style.width = `${pct}%`;
+  },
+});
+
+function setStatus(state, text) {
+  $('status').dataset.state = state;
+  $('statusText').textContent = text;
+}
+
+// ---------- picker ----------
+function renderPicker() {
+  $('pickerName').textContent = MODELS[model].name;
+  const menu = $('pickerMenu');
+  menu.replaceChildren();
+  for (const [key, m] of Object.entries(MODELS)) {
+    const b = el('button', 'pick');
+    b.type = 'button';
+    b.setAttribute('role', 'menuitemradio');
+    b.setAttribute('aria-checked', String(key === model));
+    const txt = el('span', 'pick-text');
+    txt.append(el('strong', null, m.name), el('span', null, m.note), el('small', null, `Download once: ${m.size.webgpu} (GPU) · ${m.size.wasm} (CPU)`));
+    const tick = el('span', 'pick-tick');
+    tick.innerHTML = ICON.check;
+    b.append(txt, tick);
+    b.onclick = () => {
+      model = key;
+      localStorage.setItem(PREFS, key);
+      closePicker();
+      renderPicker();
+      if (loaded && loaded.model !== key) setStatus('idle', 'Loads on next message');
+      updateMeter();
+      $('input').focus();
+    };
+    menu.append(b);
+  }
+}
+function closePicker() { $('pickerMenu').hidden = true; $('pickerBtn').setAttribute('aria-expanded', 'false'); }
+$('pickerBtn').onclick = (e) => {
+  e.stopPropagation();
+  if (runner.busy) return;
+  const open = $('pickerMenu').hidden;
+  $('pickerMenu').hidden = !open;
+  $('pickerBtn').setAttribute('aria-expanded', String(open));
+};
+document.addEventListener('click', (e) => { if (!e.target.closest('.picker')) closePicker(); });
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') { closePicker(); closeSide(); } });
+
+// ---------- sidebar ----------
+const mobile = () => matchMedia('(max-width: 820px)').matches;
+function openSide() { $('app').classList.add('side-shown'); $('app').classList.remove('side-hidden'); if (mobile()) $('scrim').hidden = false; }
+function closeSide() { if (mobile()) $('app').classList.remove('side-shown'); else $('app').classList.add('side-hidden'); $('scrim').hidden = true; }
+$('sideOpen').onclick = openSide;
+$('sideClose').onclick = closeSide;
+$('scrim').onclick = closeSide;
+
+function renderHistory() {
+  const list = $('history');
+  list.replaceChildren();
+  for (const c of chats) {
+    const li = el('li', c === current ? 'on' : '');
+    const open = el('button', 'h-open', c.title);
+    open.type = 'button';
+    open.title = c.title;
+    open.onclick = () => { if (runner.busy) runner.stop(); openChat(c); if (mobile()) closeSide(); };
+    const del = el('button', 'h-del');
+    del.type = 'button';
+    del.setAttribute('aria-label', `Delete "${c.title}"`);
+    del.innerHTML = ICON.trash;
+    del.onclick = () => {
+      if (!confirm(`Delete "${c.title}"?`)) return;
+      chats = chats.filter((x) => x !== c);
+      save();
+      if (c === current) newChat(); else renderHistory();
+    };
+    li.append(open, del);
+    list.append(li);
+  }
+  if (!chats.length) list.append(el('li', 'h-empty', 'No chats yet.'));
+}
+
+// ---------- the thread ----------
+const scroller = $('scroll');
+const nearBottom = () => scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight < 80;
+let stick = true;
+scroller.addEventListener('scroll', () => { stick = nearBottom(); $('toBottom').hidden = stick; });
+const toBottom = (force) => { if (force || stick) scroller.scrollTop = scroller.scrollHeight; };
+$('toBottom').onclick = () => { stick = true; scroller.scrollTo({ top: scroller.scrollHeight, behavior: 'smooth' }); };
+
+function setEmpty() {
+  const empty = !current?.messages.length;
+  $('main').classList.toggle('empty', empty);
+  $('welcome').hidden = !empty;
+  $('chips').hidden = !empty;
+}
+
+function userTurn(text, files = []) {
+  const li = el('li', 'turn user');
+  if (files.length) {
+    const row = el('ul', 'sent-files');
+    for (const f of files) row.append(fileChip(f));
+    li.append(row);
+  }
+  if (text) li.append(el('div', 'bubble', text));
+  $('thread').append(li);
+  return li;
+}
+
+function assistantTurn(text, { time, last } = {}) {
+  const li = el('li', 'turn bot');
+  const mark = el('span', 'avatar');
+  mark.innerHTML = ICON.mark;
+  const col = el('div', 'bot-col');
+  const body = el('div', 'md');
+  if (text != null) body.innerHTML = markdown(text);
+  const tools = el('div', 'tools');
+  col.append(body, tools);
+  li.append(mark, col);
+  $('thread').append(li);
+  if (text != null) addTools({ li, body, tools, text, time, last });
+  return { li, body, tools, col };
+}
+
+function addTools({ tools, text, time }) {
+  tools.replaceChildren();
+  const copy = el('button', 'tool');
+  copy.type = 'button';
+  copy.setAttribute('aria-label', 'Copy the answer');
+  copy.innerHTML = ICON.copy;
+  copy.onclick = async () => {
+    await copyText(text);
+    copy.innerHTML = ICON.check;
+    setTimeout(() => { copy.innerHTML = ICON.copy; }, 1400);
+  };
+  const again = el('button', 'tool again');
+  again.type = 'button';
+  again.setAttribute('aria-label', 'Write the answer again');
+  again.innerHTML = ICON.again;
+  again.onclick = regenerate;
+  tools.append(copy, again);
+  if (time) tools.append(el('span', 'time', time));
+}
+
+function noteTurn(text, cls = '') {
+  const li = el('li', `turn note ${cls}`);
+  li.append(el('div', 'note-box', text));
+  $('thread').append(li);
+  toBottom(true);
+  return li;
+}
+
+function paint(l) {
+  l.body.innerHTML = markdown(l.text) || '';
+  l.body.classList.toggle('writing', true);
+  l.wait.hidden = !!l.text;
+  toBottom();
+}
+
+function renderThread() {
+  $('thread').replaceChildren();
+  const msgs = current?.messages ?? [];
+  msgs.forEach((m, i) => {
+    const t = m.role === 'user' ? userTurn(m.content, m.files) : assistantTurn(m.content, { time: m.time }).li;
+    t.dataset.i = i;
+  });
+  markLast();
+  setEmpty();
+  stick = true;
+  toBottom(true);
+}
+// Only the last answer can be written again.
+function markLast() {
+  const bots = $('thread').querySelectorAll('.turn.bot');
+  bots.forEach((b, i) => b.classList.toggle('last', i === bots.length - 1));
+}
+
+// ---------- chats ----------
+// Each chat has its own address, chat.html#<id>: reload reopens it, Back goes to the one before.
+function setUrl(id, push = true) {
+  const url = id ? `#${id}` : location.pathname + location.search;
+  if ((location.hash.slice(1) || null) === (id || null)) return;
+  history[push ? 'pushState' : 'replaceState'](null, '', url);
+}
+const chatFromUrl = () => chats.find((c) => c.id === decodeURIComponent(location.hash.slice(1))) ?? null;
+addEventListener('popstate', () => {
+  if (runner.busy) runner.stop();
+  const c = chatFromUrl();
+  if (c) openChat(c, { url: false }); else newChat({ url: false });
+});
+
+function newChat({ url = true } = {}) {
+  current = null;
+  if (url) setUrl(null);
+  renderThread();
+  renderHistory();
+  updateMeter();
+  $('input').focus();
+}
+function openChat(c, { url = true } = {}) {
+  current = c;
+  if (url) setUrl(c.id);
+  renderThread();
+  renderHistory();
+  updateMeter();
+}
+
+// ---------- sending ----------
+async function answer() {
+  const ui = assistantTurn(null);
+  ui.li.dataset.i = current.messages.length;
+  const wait = el('div', 'wait');
+  const loading = el('span', 'wait-text', '');
+  const bar = el('i');
+  const rail = el('span', 'rail');
+  rail.append(bar);
+  wait.append(el('span', 'dots'), loading, rail);
+  rail.hidden = true;
+  ui.col.prepend(wait);
+  live = { text: '', body: ui.body, wait, loading, bar, raf: null };
+  toBottom(true);
+  busy(true);
+  const chat = current;
+  try {
+    if (loaded?.model !== model) {
+      for (const k in progress) delete progress[k];
+      loading.textContent = `Loading ${MODELS[model].name}…`;
+      rail.hidden = false;
+      setStatus('busy', 'Loading…');
+      loaded = await runner.call('load', { model });
+      runner.setTimeLimit(LIMIT[loaded.device] ?? LIMIT.wasm);
+      rail.hidden = true;
+    }
+    loading.textContent = '';
+    setStatus('busy', loaded.device === 'webgpu' ? 'Writing · GPU' : 'Writing · CPU');
+    const t0 = performance.now();
+    const text = await runner.call('reply', chat.messages.map(forModel), { model });
+    const time = `${((performance.now() - t0) / 1000).toFixed(1)} s`;
+    chat.messages.push({ role: 'assistant', content: text || '(No answer.)', time });
+    if (chat === current) {
+      ui.body.innerHTML = markdown(text || '(No answer.)');
+      addTools({ tools: ui.tools, text, time });
+    }
+  } catch (err) {
+    console.error(err);
+    const partial = live?.text.trim();
+    if (partial) {
+      chat.messages.push({ role: 'assistant', content: partial });
+      addTools({ tools: ui.tools, text: partial });
+    } else ui.li.remove();
+    if (err instanceof Stopped) loaded = null;
+    if (!(err instanceof Stopped && err.reason === 'user')) {
+      noteTurn(err instanceof Stopped
+        ? `${err.message} The model was unloaded to protect the computer. Try a shorter question, or switch to SmolLM2 360M.`
+        : `Something went wrong: ${err.message}`, 'err');
+    }
+  } finally {
+    if (live?.raf) cancelAnimationFrame(live.raf);
+    live = null;
+    wait.remove();
+    ui.body.classList.remove('writing');
+    chat.updated = Date.now();
+    save();
+    markLast();
+    busy(false);
+    updateMeter();
+    setStatus(loaded ? 'ready' : 'idle', loaded ? (loaded.device === 'webgpu' ? `${MODELS[loaded.model].name} · GPU` : `${MODELS[loaded.model].name} · CPU`) : 'Not loaded');
+    toBottom();
+  }
+}
+
+// Returns false when the message wasn't sent (too long, or busy), so the composer keeps it.
+async function send(text, files = []) {
+  text = text.trim();
+  if ((!text && !files.length) || runner.busy || reading) return false;
+  const msg = { role: 'user', content: text };
+  if (files.length) msg.files = files.map(({ name, size, text: t, tokens, cut, pages }) => ({ name, size, text: t, tokens, cut, pages }));
+  const tok = await tokenizer().catch(() => null);
+  if (tok) {
+    const one = fitMessages(tok, [forModel(msg)]);
+    if (!one.fits) {
+      noteTurn(`That message is too long for the model's memory: ${one.tokens.toLocaleString()} tokens, and at most ${one.budget.toLocaleString()} fit. Shorten it or remove a file.`, 'err');
+      return false;
+    }
+  }
+  const title = text || files.map((f) => f.name).join(', ');
+  if (!current) {
+    current = { id: Date.now().toString(36), title: title.length > 48 ? `${title.slice(0, 46)}…` : title, messages: [], updated: Date.now() };
+    chats.unshift(current);
+    setUrl(current.id, false); // the new chat takes over this address, so Back doesn't land on an empty chat
+  } else if (chats[0] !== current) { chats = [current, ...chats.filter((c) => c !== current)]; }
+  current.messages.push(msg);
+  save();
+  setEmpty();
+  renderHistory();
+  userTurn(text, msg.files).dataset.i = current.messages.length - 1;
+  stick = true;
+  await answer();
+  return true;
+}
+
+async function regenerate() {
+  if (runner.busy || !current) return;
+  const msgs = current.messages;
+  if (msgs.at(-1)?.role !== 'assistant') return;
+  msgs.pop();
+  const bots = $('thread').querySelectorAll('.turn.bot');
+  bots[bots.length - 1]?.remove();
+  $('thread').querySelectorAll('.turn.note').forEach((n) => n.remove());
+  await answer();
+}
+
+function busy(on) {
+  $('composer').classList.toggle('busy', on);
+  $('send').setAttribute('aria-label', on ? 'Stop' : 'Send');
+  $('send').disabled = !on && !canSend();
+  $('pickerBtn').disabled = on;
+}
+
+// ---------- composer ----------
+const input = $('input');
+const grow = () => { input.style.height = 'auto'; input.style.height = `${Math.min(input.scrollHeight, 220)}px`; };
+input.addEventListener('input', () => { grow(); if (!runner.busy) $('send').disabled = !canSend(); meterSoon(); });
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); $('composer').requestSubmit(); }
+});
+$('composer').onsubmit = async (e) => {
+  e.preventDefault();
+  if (runner.busy) { runner.stop(); return; }
+  if (!canSend()) return;
+  const text = input.value, files = pending;
+  input.value = '';
+  pending = [];
+  renderAttached();
+  grow();
+  $('send').disabled = true;
+  if (!(await send(text, files))) { // give it back to fix
+    input.value = text;
+    pending = files;
+    renderAttached();
+    grow();
+    $('send').disabled = !canSend();
+  }
+};
+$('newChat').onclick = () => { if (runner.busy) runner.stop(); newChat(); if (mobile()) closeSide(); };
+
+for (const s of SUGGEST) {
+  const b = el('button', 'chip', s);
+  b.type = 'button';
+  b.onclick = () => send(s);
+  $('chips').append(b);
+}
+
+// copy buttons inside code blocks
+$('thread').addEventListener('click', async (e) => {
+  const b = e.target.closest('.code-copy');
+  if (!b) return;
+  await copyText(b.closest('.code').querySelector('code').textContent);
+  b.textContent = 'Copied';
+  setTimeout(() => { b.textContent = 'Copy'; }, 1400);
+});
+
+function copyText(text) {
+  if (navigator.clipboard && self.isSecureContext) return navigator.clipboard.writeText(text);
+  const ta = el('textarea');
+  ta.value = text;
+  ta.style.cssText = 'position:fixed;opacity:0';
+  document.body.append(ta);
+  ta.select();
+  document.execCommand('copy');
+  ta.remove();
+  return Promise.resolve();
+}
+
+// ---------- files ----------
+// What the model is sent for a message: its files' text first, then what was typed.
+function forModel(m) {
+  if (!m.files?.length) return { role: m.role, content: m.content };
+  const files = m.files.map((f) => `File: ${f.name}${f.cut ? ' (only the first part of it)' : ''}\n-----\n${f.text}\n----- end of ${f.name} -----`).join('\n\n');
+  return { role: m.role, content: `${files}\n\n${m.content || 'Summarise this file.'}` };
+}
+
+const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|xml|html?|css|m?js|tsx?|jsx|php|py|java|c|cpp|h|cs|go|rb|rs|sh|bat|ps1|sql|ya?ml|ini|toml|log|srt|vtt)$/i;
+const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build';
+const FILE_ROOM = 150; // tokens kept free for the question that goes with the files
+let pending = [];      // files attached to the message being written
+let reading = 0;       // files still being read
+
+const sizeLabel = (b) => (b < 1024 ? `${b} B` : b < 1048576 ? `${Math.round(b / 1024)} KB` : `${(b / 1048576).toFixed(1)} MB`);
+const canSend = () => !reading && (!!input.value.trim() || pending.length > 0);
+const tokenizer = () => loadTokenizer(model);
+
+async function pdfText(file) {
+  const pdfjs = await import(`${PDFJS}/pdf.min.mjs`);
+  pdfjs.GlobalWorkerOptions.workerSrc = `${PDFJS}/pdf.worker.min.mjs`;
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
+  const pages = [];
+  for (let n = 1; n <= Math.min(doc.numPages, 60); n++) {
+    const content = await (await doc.getPage(n)).getTextContent();
+    pages.push(content.items.map((it) => it.str + (it.hasEOL ? '\n' : ' ')).join('').replace(/[ \t]+\n/g, '\n').trim());
+  }
+  const count = doc.numPages;
+  await doc.destroy();
+  return { text: pages.join('\n\n'), pages: count };
+}
+
+// Read a file to text. Throws a plain-words error for files it can't read.
+async function readFile(file) {
+  const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+  if (isPdf) {
+    if (file.size > 25 * 1048576) throw new Error(`${file.name} is over 25 MB.`);
+    const r = await pdfText(file);
+    if (!r.text.trim()) throw new Error(`${file.name} has no text to read (it may be a scan, which is only pictures).`);
+    return r;
+  }
+  if (TEXT_EXT.test(file.name) || file.type.startsWith('text/') || file.type === 'application/json') {
+    if (file.size > 5 * 1048576) throw new Error(`${file.name} is over 5 MB.`);
+    const text = (await file.text()).replace(/\r\n?/g, '\n').trim();
+    if (!text) throw new Error(`${file.name} is empty.`);
+    return { text };
+  }
+  if (/\.(docx?|odt|rtf|pages)$/i.test(file.name)) throw new Error(`${file.name}: Word files can't be read yet. Save it as PDF or .txt first.`);
+  if (file.type.startsWith('image/')) throw new Error(`${file.name}: this chat model can't see pictures. The Playground can describe a photo.`);
+  throw new Error(`${file.name}: only text and PDF files can be attached.`);
+}
+
+// Cut text to fit `room` tokens, keeping the start.
+function cutToFit(tok, text, room) {
+  let t = text;
+  for (let i = 0; i < 6; i++) {
+    const n = tok.encode(t).length;
+    if (n <= room) return { text: t, tokens: n };
+    t = t.slice(0, Math.floor(t.length * (room / n) * 0.97));
+  }
+  return { text: t, tokens: tok.encode(t).length };
+}
+
+async function addFiles(list) {
+  const files = [...list];
+  if (!files.length || runner.busy) return;
+  reading += files.length;
+  $('send').disabled = true;
+  const placeholders = files.map((f) => ({ name: f.name, size: f.size, loading: true }));
+  pending.push(...placeholders);
+  renderAttached();
+  const tok = await tokenizer().catch(() => null);
+  for (const [i, file] of files.entries()) {
+    const ph = placeholders[i];
+    try {
+      const { text, pages } = await readFile(file);
+      if (!tok) throw new Error("the model's tokenizer didn't load, so the file can't be measured.");
+      const base = countTokens(tok, []);
+      const others = pending.filter((f) => f !== ph && !f.loading).reduce((n, f) => n + f.tokens + 20, 0);
+      const room = CONTEXT_TOKENS - ANSWER_TOKENS - base - FILE_ROOM - others - 20;
+      if (room < 200) throw new Error(`No room left for ${file.name}: the attached files already fill the model's memory.`);
+      const full = tok.encode(text).length;
+      const fit = full > room ? cutToFit(tok, text, room) : { text, tokens: full };
+      Object.assign(ph, { loading: false, text: fit.text, tokens: fit.tokens, pages,
+        cut: full > room ? Math.max(1, Math.round((fit.text.length / text.length) * 100)) : 0 });
+    } catch (err) {
+      pending = pending.filter((f) => f !== ph);
+      noteTurn(err.message.startsWith(file.name) || err.message.startsWith('No room') ? err.message : `${file.name}: ${err.message}`, 'err');
+    } finally {
+      reading--;
+      renderAttached();
+    }
+  }
+  $('send').disabled = runner.busy ? false : !canSend();
+  updateMeter();
+  input.focus();
+}
+
+function fileChip(f, onRemove) {
+  const li = el('li', `file-chip${f.loading ? ' loading' : ''}${f.cut ? ' cut' : ''}`);
+  const icon = el('span', 'fc-icon');
+  icon.innerHTML = ICON.file;
+  const txt = el('span', 'fc-text');
+  txt.append(el('span', 'fc-name', f.name));
+  const bits = f.loading ? ['Reading…'] : [sizeLabel(f.size), f.pages ? `${f.pages} page${f.pages === 1 ? '' : 's'}` : null, `${(f.tokens ?? 0).toLocaleString()} tokens`].filter(Boolean);
+  txt.append(el('span', 'fc-meta', bits.join(' · ')));
+  if (f.cut) txt.append(el('span', 'fc-cut', `Too long: only the first ${f.cut}% fits`));
+  li.title = f.cut ? `Only the first ${f.cut}% of ${f.name} fits in the model's memory, so the rest is left out.` : f.name;
+  li.append(icon, txt);
+  if (onRemove) {
+    const x = el('button', 'fc-x');
+    x.type = 'button';
+    x.setAttribute('aria-label', `Remove ${f.name}`);
+    x.innerHTML = ICON.x;
+    x.onclick = onRemove;
+    li.append(x);
+  }
+  return li;
+}
+
+function renderAttached() {
+  const ul = $('attached');
+  ul.replaceChildren(...pending.map((f) => fileChip(f, f.loading ? null : () => {
+    pending = pending.filter((x) => x !== f);
+    renderAttached();
+    $('send').disabled = !runner.busy && !canSend();
+    updateMeter();
+  })));
+  ul.hidden = !pending.length;
+}
+
+$('attach').onclick = () => $('file').click();
+$('file').onchange = () => { addFiles($('file').files); $('file').value = ''; };
+input.addEventListener('paste', (e) => { if (e.clipboardData?.files.length) { e.preventDefault(); addFiles(e.clipboardData.files); } });
+let dragDepth = 0;
+const hasFiles = (e) => [...(e.dataTransfer?.types ?? [])].includes('Files');
+document.addEventListener('dragenter', (e) => { if (hasFiles(e)) { dragDepth++; $('drop').hidden = false; } });
+document.addEventListener('dragleave', (e) => { if (hasFiles(e) && --dragDepth <= 0) { dragDepth = 0; $('drop').hidden = true; } });
+document.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+document.addEventListener('drop', (e) => {
+  if (!hasFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  $('drop').hidden = true;
+  addFiles(e.dataTransfer.files);
+});
+
+// ---------- context meter ----------
+// How much of the model's memory this chat uses: everything sent with the next message, and the
+// part kept free for the answer. When the chat no longer fits, the oldest messages are left out,
+// and a line in the thread shows where the model's memory now starts.
+let meterRun = 0, meterTimer = null;
+const meterSoon = () => { clearTimeout(meterTimer); meterTimer = setTimeout(updateMeter, 250); };
+
+async function updateMeter() {
+  const run = ++meterRun;
+  let tok;
+  try { tok = await tokenizer(); } catch { $('meter').hidden = true; return; }
+  if (run !== meterRun) return;
+  const msgs = (current?.messages ?? []).map(forModel);
+  const draft = input.value.trim(), ready = pending.filter((f) => !f.loading);
+  const withDraft = !!(draft || ready.length);
+  if (withDraft) msgs.push(forModel({ role: 'user', content: draft, files: ready }));
+  const fit = fitMessages(tok, msgs);
+  const used = fit.tokens;
+  const firstKept = msgs.length - fit.messages.length;
+
+  $('mUsed').style.width = `${Math.min(100, (used / CONTEXT_TOKENS) * 100)}%`;
+  $('mAnswer').style.width = `${(ANSWER_TOKENS / CONTEXT_TOKENS) * 100}%`;
+  const pct = Math.round((used / fit.budget) * 100);
+  const meter = $('meter');
+  meter.hidden = false;
+  meter.dataset.state = !fit.fits ? 'over' : fit.dropped ? 'full' : pct >= 75 ? 'high' : 'ok';
+  $('meterText').textContent = !fit.fits
+    ? `Too long: ${used.toLocaleString()} / ${fit.budget.toLocaleString()} tokens`
+    : `${used.toLocaleString()} / ${CONTEXT_TOKENS.toLocaleString()} tokens${fit.dropped ? ` · ${fit.dropped} older message${fit.dropped === 1 ? '' : 's'} left out` : ''}`;
+
+  const fileTokens = [...(current?.messages ?? []).slice(firstKept), ...(withDraft ? [{ files: ready }] : [])]
+    .flatMap((m) => m.files ?? []).reduce((n, f) => n + (f.tokens || 0), 0);
+  const base = countTokens(tok, []);
+  $('meterInfo').replaceChildren(
+    el('p', null, `The model keeps up to ${CONTEXT_TOKENS.toLocaleString()} tokens in mind at once (about ${(Math.round(CONTEXT_TOKENS * 0.75 / 100) * 100).toLocaleString()} words). The limit keeps a mid-range computer safe.`),
+    breakdown([
+      ['Instructions', base],
+      ['Chat', Math.max(0, used - base - fileTokens)],
+      ['Attached files', fileTokens],
+      ['Kept for the answer', ANSWER_TOKENS],
+      ['Free', Math.max(0, fit.budget - used)],
+    ]),
+    el('p', null, fit.dropped
+      ? `This chat is longer than that, so its ${fit.dropped} oldest message${fit.dropped === 1 ? ' is' : 's are'} no longer sent. The line in the chat shows where the model's memory starts. Start a new chat for a fresh start.`
+      : 'When a chat grows past the limit, the oldest messages are left out first.'),
+  );
+
+  // the "memory starts here" line
+  $('thread').querySelector('.ctx-cut')?.remove();
+  if (fit.dropped && current?.messages.length) {
+    const line = el('li', 'ctx-cut', firstKept >= current.messages.length
+      ? 'The model no longer sees any message above. Only your next message fits.'
+      : 'Messages above this line are no longer sent to the model.');
+    const at = $('thread').querySelector(`.turn[data-i="${firstKept}"]`);
+    if (at) at.before(line); else $('thread').append(line);
+  }
+}
+
+function breakdown(rows) {
+  const dl = el('dl', 'meter-rows');
+  for (const [k, v] of rows) dl.append(el('dt', null, k), el('dd', null, v.toLocaleString()));
+  return dl;
+}
+
+$('meterText').onclick = () => {
+  const open = $('meterInfo').hidden;
+  $('meterInfo').hidden = !open;
+  $('meterText').setAttribute('aria-expanded', String(open));
+};
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.meter')) { $('meterInfo').hidden = true; $('meterText').setAttribute('aria-expanded', 'false'); }
+});
+
+// ---------- go ----------
+if (location.protocol === 'file:') noteTurn('Open this page through a web server (like WPRack), not as a file.', 'err');
+renderPicker();
+setStatus('idle', 'Not loaded');
+if (mobile()) $('app').classList.remove('side-shown');
+{ // reopen the chat in the address, if it's still there
+  const c = chatFromUrl();
+  if (c) openChat(c, { url: false });
+  else { newChat({ url: false }); setUrl(null, false); } // a deleted chat's address: just drop it
+}

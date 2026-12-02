@@ -39,7 +39,7 @@ export function createSafeRunner(recipeUrl, {
   freezeMs = 4_000,            // how far behind the page's timer may fall
   onProgress,                  // called with the model's progress events (downloads, tokens)
 } = {}) {
-  const workerUrl = new URL('./safe-worker.js', import.meta.url);
+  const workerUrl = new URL(`./safe-worker.js${new URL(import.meta.url).search}`, import.meta.url); // same ?v= as this file
   const recipe = String(new URL(recipeUrl, location.href));
   let worker = null, job = null, seq = 0;
 

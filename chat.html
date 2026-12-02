@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<title>Chat</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=Newsreader:opsz,wght@6..72,400;6..72,500&family=Schibsted+Grotesk:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="kit/chat.css?v=4">
+</head>
+<body>
+<noscript><p style="padding:24px">The chat needs JavaScript, and must be opened through a web server.</p></noscript>
+
+<div class="app" id="app">
+  <aside class="side" id="side" aria-label="Chats">
+    <div class="side-top">
+      <a class="side-home" href="./" title="Back to Local AI recipes">Local AI</a>
+      <button class="icon-btn side-close" id="sideClose" type="button" aria-label="Close the chat list">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 6l-6 6 6 6"/></svg>
+      </button>
+    </div>
+    <button class="new-chat" id="newChat" type="button">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg>
+      New chat
+    </button>
+    <p class="side-label">Recent</p>
+    <ul class="history" id="history"></ul>
+    <div class="side-foot">
+      <p class="side-note">Chats are kept in this browser only.</p>
+      <a href="recipes/chat.js" target="_blank" rel="noopener">The code (chat.js)</a>
+    </div>
+  </aside>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <main class="main" id="main">
+    <header class="top">
+      <button class="icon-btn side-open" id="sideOpen" type="button" aria-label="Open the chat list">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/></svg>
+      </button>
+      <div class="picker">
+        <button class="picker-btn" id="pickerBtn" type="button" aria-haspopup="menu" aria-expanded="false">
+          <span id="pickerName">Qwen2.5 0.5B</span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5"/></svg>
+        </button>
+        <div class="picker-menu" id="pickerMenu" role="menu" hidden></div>
+      </div>
+      <span class="status" id="status" title="Where the model runs">
+        <i class="dot"></i><span id="statusText">Not loaded</span>
+      </span>
+    </header>
+
+    <div class="scroll" id="scroll">
+      <section class="welcome" id="welcome">
+        <h1>What can I help with?</h1>
+        <p>A small AI model that runs on this computer. Nothing you type leaves it.</p>
+      </section>
+      <ol class="thread" id="thread" aria-live="polite"></ol>
+    </div>
+
+    <div class="dock">
+      <button class="to-bottom" id="toBottom" type="button" aria-label="Scroll to the latest message" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M6 13l6 6 6-6"/></svg>
+      </button>
+      <form class="composer" id="composer">
+        <ul class="attached" id="attached" hidden></ul>
+        <div class="composer-row">
+          <button class="attach" id="attach" type="button" aria-label="Attach a file" title="Attach a text or PDF file">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11.5l-7.8 7.8a5 5 0 0 1-7.1-7.1l8.2-8.2a3.3 3.3 0 0 1 4.7 4.7l-8.2 8.2a1.7 1.7 0 0 1-2.4-2.4l7.5-7.5"/></svg>
+          </button>
+          <input type="file" id="file" multiple hidden
+            accept=".txt,.md,.markdown,.csv,.tsv,.json,.xml,.html,.htm,.css,.js,.mjs,.ts,.jsx,.tsx,.php,.py,.java,.c,.cpp,.h,.cs,.go,.rb,.rs,.sh,.bat,.ps1,.sql,.yml,.yaml,.ini,.toml,.log,.srt,.vtt,.pdf,text/*,application/pdf,application/json">
+          <textarea id="input" rows="1" placeholder="Message the model" aria-label="Message" autocomplete="off"></textarea>
+          <button class="send" id="send" type="submit" aria-label="Send" disabled>
+            <svg class="i-send" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>
+            <svg class="i-stop" viewBox="0 0 24 24" aria-hidden="true"><rect x="7" y="7" width="10" height="10" rx="1.5"/></svg>
+          </button>
+        </div>
+      </form>
+      <div class="meter" id="meter" hidden>
+        <div class="meter-bar" aria-hidden="true"><i class="m-used" id="mUsed"></i><i class="m-answer" id="mAnswer"></i></div>
+        <button class="meter-text" id="meterText" type="button" aria-expanded="false" aria-controls="meterInfo"></button>
+        <div class="meter-info" id="meterInfo" hidden></div>
+      </div>
+      <div class="chips" id="chips"></div>
+      <p class="fine">Small models are quick but can get facts wrong. Check anything important.</p>
+      <div class="drop" id="drop" hidden><p>Drop a text or PDF file to attach it</p></div>
+    </div>
+  </main>
+</div>
+
+<script type="module" src="kit/chat-app.js?v=4"></script>
+</body>
+</html>

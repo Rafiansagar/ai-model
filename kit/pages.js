@@ -3,7 +3,7 @@
 // and create the page file (a copy of caption.html with its data-page changed).
 
 // Bump after changing a recipe file, so browsers (and the demo workers) fetch the new one.
-export const RECIPE_VERSION = 2;
+export const RECIPE_VERSION = 4;
 
 const HFD = 'https://huggingface.co/datasets';
 export const SAMPLES = {
@@ -29,6 +29,7 @@ export const MENU = [
   { group: 'Find', pages: ['objects', 'phrases', 'find'] },
   { group: 'Outline', pages: ['outline'] },
   { group: 'Ask about an area', pages: ['area'] },
+  { group: 'Talk', pages: ['chat'] },
   { group: 'Everything at once', pages: ['playground'] },
 ];
 
@@ -42,6 +43,10 @@ export const PAGES = {
   load: { kind: 'start', file: 'load.html', menu: 'Load a model', title: 'Load a model and keep it' },
   safe: { kind: 'start', file: 'safe.html', menu: 'Run it safely', title: 'Run it safely' },
   project: { kind: 'start', file: 'project.html', menu: 'Use it in a project', title: 'Use a recipe in a real project' },
+  chat: {
+    kind: 'link', file: 'chat.html', menu: 'Chat with a model', title: 'Chat with a model',
+    intro: 'Type a question and get an answer from a small language model running on this computer.',
+  },
   playground: { kind: 'link', file: 'playground.html', menu: 'Playground', title: 'Playground' },
 
   caption: {

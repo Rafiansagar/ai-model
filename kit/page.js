@@ -2,10 +2,10 @@
 // code, notes) and the start-here guides. Demos run the recipe files themselves, through
 // recipes/safe-runner.js, so what you copy is exactly what just ran.
 
-import { MENU, PAGES, SAMPLES, pageOrder, RECIPE_VERSION } from './pages.js';
+import { MENU, PAGES, SAMPLES, pageOrder, RECIPE_VERSION } from './pages.js?v=5';
 
 const v = (url) => `${url}?v=${RECIPE_VERSION}`;
-import { createSafeRunner, Stopped } from '../recipes/safe-runner.js';
+import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=5';
 
 const slug = document.body.dataset.page;
 const page = PAGES[slug];
@@ -515,7 +515,10 @@ const STARTS = {
   index(main) {
     main.append(h('header', { class: 'doc-head' },
       h('h1', {}, 'Local AI recipes'),
-      h('p', { class: 'lead' }, 'Working code for AI that runs inside the browser, on this computer: no server, no API key, nothing sent anywhere. Each page does one job. Try it on a photo, then copy the code into a real project.')));
+      h('p', { class: 'lead' }, 'Working code for AI that runs inside the browser, on this computer: no server, no API key, nothing sent anywhere. Each page does one job. Try it on a photo, then copy the code into a real project.'),
+      h('div', { class: 'actions' },
+        h('a', { class: 'run cta', href: 'chat.html' }, 'Start chatting'),
+        h('a', { class: 'quiet cta', href: 'playground.html' }, 'Open the photo playground'))));
     main.append(h('section', {}, h('h2', {}, 'How a recipe page works'), h('dl', { class: 'terms' },
       h('dt', {}, 'Try it'), h('dd', {}, 'Run the recipe on the sample photo or your own. The demo runs the same file you copy.'),
       h('dt', {}, 'What comes back'), h('dd', {}, 'The exact result your code gets, so you know its shape before you write anything.'),
@@ -533,7 +536,11 @@ const STARTS = {
     main.append(h('section', {}, h('h2', {}, 'Models used'), h('table', { class: 'table' },
       h('thead', {}, h('tr', {}, h('th', {}, 'Model'), h('th', {}, 'Used for'), h('th', {}, 'Download'), h('th', {}, 'Licence'))),
       h('tbody', {}, h('tr', {}, h('td', {}, h('a', { href: 'https://huggingface.co/onnx-community/Florence-2-base-ft', target: '_blank', rel: 'noopener' }, 'Florence-2 base')),
-        h('td', {}, 'Captions, reading text, finding and outlining things'), h('td', {}, '357 MB GPU, 667 MB CPU'), h('td', {}, 'MIT'))))));
+        h('td', {}, 'Captions, reading text, finding and outlining things'), h('td', {}, '357 MB GPU, 667 MB CPU'), h('td', {}, 'MIT')),
+      h('tr', {}, h('td', {}, h('a', { href: 'https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct', target: '_blank', rel: 'noopener' }, 'Qwen2.5 0.5B Instruct')),
+        h('td', {}, 'Chat: answers questions, many languages'), h('td', {}, '786 MB GPU, 512 MB CPU'), h('td', {}, 'Apache 2.0')),
+      h('tr', {}, h('td', {}, h('a', { href: 'https://huggingface.co/HuggingFaceTB/SmolLM2-360M-Instruct', target: '_blank', rel: 'noopener' }, 'SmolLM2 360M Instruct')),
+        h('td', {}, 'Chat on weaker computers, English'), h('td', {}, '388 MB GPU, 365 MB CPU'), h('td', {}, 'Apache 2.0'))))));
   },
 
   load(main) {
