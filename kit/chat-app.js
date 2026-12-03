@@ -7,7 +7,7 @@ import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=18';
 // The same chat.js the worker runs, here only for its tokenizer: counting what fits in the context.
 import { MODELS as REPOS, SYSTEM, loadTokenizer, fitMessages, countTokens, countSummaryPrompt, withSummary,
   summaryMessages, tidySummary, titleMessages, cleanTitle, CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=18';
-import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=19';
+import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=20';
 
 const V = 18; // bump with the recipe, so browsers fetch the new chat.js (keep the imports above in step)
 const MODELS = {
@@ -179,10 +179,14 @@ async function refreshLms() {
 // One streamed request to LM Studio, its pieces shown as they arrive.
 async function viaLms(messages, { maxTokens, status = 'token' } = {}) {
   lmsAbort = new AbortController();
+  let lmsStarted = false; // the server answered, so a later network error means it dropped the answer
   try {
-    return (await lmsChat(MODELS[model].lms, messages, { signal: lmsAbort.signal, maxTokens, onToken: (text) => onBeat({ status, text }) })).trim();
+    return (await lmsChat(MODELS[model].lms, messages, { signal: lmsAbort.signal, maxTokens, onStart: () => { lmsStarted = true; }, onToken: (text) => onBeat({ status, text }) })).trim();
   } catch (err) {
     if (err.name === 'AbortError') throw new Stopped('user', 'Stopped.');
+    // "terminated" / "network error": LM Studio dropped the answer, usually because a request for another
+    // model made it unload this one (it keeps one automatically loaded model at a time).
+    if (err instanceof TypeError && lmsStarted) throw new Error(`LM Studio stopped this answer partway. Usually another chat or PC asked for a different model, and LM Studio unloaded this one to load it. Send again, or in LM Studio turn off Server Settings › "Only Keep Last JIT Loaded Model".`);
     if (err instanceof TypeError) throw new Error(`Couldn't reach LM Studio at ${LMS}. Start its server (Developer tab) and turn on CORS in its settings.`);
     throw err;
   } finally { lmsAbort = null; }
@@ -631,6 +635,7 @@ async function answer() {
 async function send(text, files = []) {
   text = text.trim();
   if ((!text && !files.length) || answering || reading) return false;
+  if (isLms(model) && !sees() && files.some((f) => f.image)) await refreshLms();
   if (files.some((f) => f.image) && !sees()) {
     noteTurn(`${MODELS[model].name} can't see images. Pick a model marked "Sees images" (LM Studio vision models), or remove the image.`, 'err');
     return false;
@@ -1049,6 +1054,8 @@ async function addFiles(list) {
   if (!files.length || answering) return;
   reading += files.length;
   $('send').disabled = true;
+  // A model restored from last visit doesn't know yet whether it sees images until LM Studio answers.
+  if (isLms(model) && !sees() && files.some((f) => f.type.startsWith('image/'))) await refreshLms();
   const placeholders = files.map((f) => ({ name: f.name, size: f.size, loading: true }));
   pending.push(...placeholders);
   renderAttached();

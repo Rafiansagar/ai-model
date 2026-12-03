@@ -35,7 +35,7 @@ export async function listModels() {
 // message's content can also be [{ type: 'text', text }, { type: 'image_url', image_url: { url: dataUrl } }].
 // onToken gets each new piece of text; signal (an AbortSignal) stops it. Returns the whole answer.
 // Sampling is left to LM Studio, which uses the settings saved for that model.
-export async function chat(id, messages, { signal, onToken, maxTokens } = {}) {
+export async function chat(id, messages, { signal, onToken, onStart, maxTokens } = {}) {
   const r = await fetch(`${LMS}/v1/chat/completions`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -47,6 +47,7 @@ export async function chat(id, messages, { signal, onToken, maxTokens } = {}) {
     try { msg = (await r.json()).error?.message ?? msg; } catch {}
     throw new Error(msg);
   }
+  onStart?.();
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = '', text = '';
   for (;;) {
