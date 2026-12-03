@@ -10,7 +10,9 @@
 // (Developer tab › Settings › Enable CORS, or `lms server start --cors`).
 // LM Studio loads a model by itself on its first request, with that model's own settings.
 
-export const LMS = 'http://localhost:1234';
+// LM Studio on the computer that serves this page, so another PC on the network reaches it too.
+// For that, LM Studio has to listen on the network (`lms server start --bind 0.0.0.0 --cors`).
+export const LMS = `http://${globalThis.location?.hostname || 'localhost'}:1234`;
 
 // The chat models LM Studio has downloaded. Throws when the server can't be reached.
 // context: the tokens the model is loaded with, or what LM Studio loads it with by default (4,096).

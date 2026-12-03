@@ -189,6 +189,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 
 .note-box { padding: 10px 14px; border: 1px solid var(--line); border-radius: 12px; font-size: 14px; color: var(--muted); }
 .note.err .note-box { border-color: rgba(255, 157, 138, .35); color: var(--err); }
+.note.done .note-box { border-color: rgba(211, 169, 97, .35); }
+.note-link { padding: 0; background: none; border: 0; font: inherit; color: var(--brass); text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
 
 /* ---------- composer ---------- */
 .dock { position: relative; flex: none; width: 100%; max-width: calc(var(--col) + 48px); margin: 0 auto; padding: 0 24px 10px; }

@@ -7,7 +7,7 @@ import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=15';
 // The same chat.js the worker runs, here only for its tokenizer: counting what fits in the context.
 import { MODELS as REPOS, SYSTEM, loadTokenizer, fitMessages, countTokens, countSummaryPrompt, withSummary,
   summaryMessages, tidySummary, CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=15';
-import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=15';
+import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=16';
 
 const V = 15; // bump with the recipe, so browsers fetch the new chat.js (keep the imports above in step)
 const MODELS = {
@@ -730,22 +730,38 @@ async function runCompact() {
   live = { text: '', body: el('div'), ...box, raf: null };
   busy(true);
   cancelled = false;
+  let error = null, done = false;
   try {
     await ensureModel(live);
     setStatus('busy', 'Compacting…');
     await compact(chat, { end, l: live });
+    done = true;
   } catch (err) {
     console.error(err);
     if (err instanceof Stopped && !isLms(model)) loaded = null;
-    if (!(err instanceof Stopped && err.reason === 'user')) noteTurn(`Couldn't compact: ${err.message}`, 'err');
+    if (!(err instanceof Stopped && err.reason === 'user')) error = `Couldn't compact: ${err.message}`;
   } finally {
     live = null;
     li.remove();
     busy(false);
-    if (chat === current) { renderThread(); $('thread').querySelector('.summary-card')?.scrollIntoView({ block: 'nearest' }); }
+    if (chat === current) {
+      renderThread();
+      if (done) compactedNote(chat);
+      if (error) noteTurn(error, 'err');
+    }
     updateMeter();
     setStatus(loaded ? 'ready' : 'idle', loaded ? label(loaded) : 'Not loaded');
   }
+}
+
+// A note where /compact was run, since the summary card itself sits higher up, where the summary ends.
+function compactedNote(chat) {
+  const n = chat.summary.upto;
+  const li = noteTurn(`Compacted: ${n} earlier message${n === 1 ? ' is' : 's are'} now a summary of ${chat.summary.tokens.toLocaleString()} tokens. Your last question and answer are kept in full.`, 'done');
+  const go = el('button', 'note-link', 'View summary ↑');
+  go.type = 'button';
+  go.onclick = () => $('thread').querySelector('.summary-card')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  li.querySelector('.note-box').append(' ', go);
 }
 
 function renderSummaryCard() {
@@ -781,7 +797,9 @@ function renderSummaryCard() {
     const cancel = el('button', 'sum-cancel', 'Cancel');
     saveBtn.type = cancel.type = 'button';
     const form = el('div', 'sum-form');
-    form.append(el('p', null, 'The model sees this instead of the messages above. Fix anything it got wrong, or add what it should remember.'), ta, el('div', 'sum-buttons', saveBtn, cancel));
+    const buttons = el('div', 'sum-buttons');
+    buttons.append(saveBtn, cancel);
+    form.append(el('p', null, 'The model sees this instead of the messages above. Fix anything it got wrong, or add what it should remember.'), ta, buttons);
     body.replaceWith(form);
     edit.hidden = true;
     ta.focus();
@@ -1061,6 +1079,8 @@ async function updateMeter() {
   box.checked = autoCompact();
   box.onchange = () => { localStorage.setItem(AUTO, box.checked ? 'on' : 'off'); updateMeter(); };
   auto.append(box, document.createTextNode(' Auto-compact when memory is full'));
+  const actions = el('div', 'meter-actions');
+  actions.append(now, auto);
   $('meterInfo').replaceChildren(
     el('p', null, `The model keeps up to ${ctx().toLocaleString()} tokens in mind at once (about ${(Math.round(ctx() * 0.75 / 100) * 100).toLocaleString()} words). ${isLms(model) ? 'That is the context LM Studio loads it with.' : 'The limit keeps a mid-range computer safe.'}`),
     breakdown([
@@ -1076,7 +1096,7 @@ async function updateMeter() {
       : autoCompact()
         ? 'When the chat fills up, its older messages are summarised automatically. Type /compact to do it now.'
         : 'When the chat fills up, its oldest messages are left out. Type /compact to summarise them instead.'),
-    el('div', 'meter-actions', now, auto),
+    actions,
   );
 
   // the "memory starts here" line
