@@ -7,7 +7,7 @@
 //   import { useIndexedDBCacheOnPlainHttp } from './http-cache.js';
 //   await useIndexedDBCacheOnPlainHttp();
 
-import { env } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1';
+import { env } from '../vendor/transformers.js';
 
 const DB_NAME = 'caption-model';
 

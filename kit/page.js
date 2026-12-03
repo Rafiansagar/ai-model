@@ -2,10 +2,10 @@
 // code, notes) and the start-here guides. Demos run the recipe files themselves, through
 // recipes/safe-runner.js, so what you copy is exactly what just ran.
 
-import { MENU, PAGES, SAMPLES, pageOrder, RECIPE_VERSION } from './pages.js?v=5';
+import { MENU, PAGES, SAMPLES, pageOrder, RECIPE_VERSION } from './pages.js?v=6';
 
 const v = (url) => `${url}?v=${RECIPE_VERSION}`;
-import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=5';
+import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=6';
 
 const slug = document.body.dataset.page;
 const page = PAGES[slug];

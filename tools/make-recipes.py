@@ -19,7 +19,7 @@ HEADER = '''// {title}, with Florence-2, in the browser. No server: the photo ne
 // browser loads it from its cache. Source: https://huggingface.co/onnx-community/Florence-2-base-ft
 
 import { Florence2ForConditionalGeneration, AutoProcessor, RawImage }
-  from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1';
+  from '../vendor/transformers.js';
 
 // 'onnx-community/Florence-2-large-ft' is more accurate, about three times the download, and slower.
 const MODEL = 'onnx-community/Florence-2-base-ft';

@@ -27,10 +27,12 @@ export async function listModels() {
       loaded: m.state === 'loaded',
       context: m.loaded_context_length ?? Math.min(m.max_context_length ?? 4096, 4096),
       quant: m.quantization,
+      vision: m.type === 'vlm' || !!m.capabilities?.includes('vision'), // can be sent images
     }));
 }
 
-// Stream an answer. messages: [{ role: 'system' | 'user' | 'assistant', content }].
+// Stream an answer. messages: [{ role: 'system' | 'user' | 'assistant', content }]; for a vision model a
+// message's content can also be [{ type: 'text', text }, { type: 'image_url', image_url: { url: dataUrl } }].
 // onToken gets each new piece of text; signal (an AbortSignal) stops it. Returns the whole answer.
 // Sampling is left to LM Studio, which uses the settings saved for that model.
 export async function chat(id, messages, { signal, onToken, maxTokens } = {}) {

@@ -19,7 +19,7 @@
 // prompt hung the GPU and Chrome switched WebGPU off until restart. 2,048 keeps both safe.
 // The oldest messages are left out first: fitMessages() says which ones are sent.
 
-import { pipeline, AutoTokenizer, TextStreamer, StoppingCriteria, TemperatureLogitsWarper } from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1';
+import { pipeline, AutoTokenizer, TextStreamer, StoppingCriteria, TemperatureLogitsWarper } from '../vendor/transformers.js';
 
 export const MODELS = {
   qwen: 'onnx-community/Qwen2.5-0.5B-Instruct',

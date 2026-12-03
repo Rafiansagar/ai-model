@@ -8,7 +8,7 @@
 
 importScripts('storage.js?v=1');
 
-const LIB = 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.7.1';
+const LIB = new URL('vendor/transformers.js', self.location.href).href; // served from this site, works offline
 let lib = null, model = null, processor = null;
 let photo = { url: null, img: null };
 

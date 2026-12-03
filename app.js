@@ -95,7 +95,7 @@ class Stopped extends Error {
 let worker = null, job = null, seq = 0;
 
 function startWorker() {
-  try { worker = new Worker('worker.js?v=1'); } catch { worker = null; return; }
+  try { worker = new Worker('worker.js?v=2'); } catch { worker = null; return; }
   worker.onmessage = ({ data }) => {
     if (!job || data.id !== job.id) return;
     if (data.type === 'beat') { job.beat = performance.now(); job.onBeat?.(data.p); return; }

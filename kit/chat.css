@@ -278,6 +278,8 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .sent-files .file-chip { background: var(--raise); }
 .fc-icon { display: grid; place-items: center; width: 34px; height: 34px; flex: none; border-radius: 8px; background: var(--brass); color: var(--on-brass); }
 .fc-icon svg { width: 18px; height: 18px; }
+.fc-icon.fc-thumb { overflow: hidden; background: var(--raise-2); }
+.fc-icon.fc-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .file-chip.loading .fc-icon { background: var(--raise-2); color: var(--muted); animation: pulse 1.1s ease-in-out infinite; }
 .fc-text { display: grid; min-width: 0; line-height: 1.3; }
 .fc-name { font-size: 13.5px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

@@ -3,13 +3,13 @@
 // stopped and the model unloaded before it can freeze the computer. LM Studio's models run in the
 // LM Studio app on this computer, reached through recipes/lmstudio.js.
 
-import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=17';
+import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=18';
 // The same chat.js the worker runs, here only for its tokenizer: counting what fits in the context.
 import { MODELS as REPOS, SYSTEM, loadTokenizer, fitMessages, countTokens, countSummaryPrompt, withSummary,
-  summaryMessages, tidySummary, titleMessages, cleanTitle, CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=17';
-import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=17';
+  summaryMessages, tidySummary, titleMessages, cleanTitle, CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=18';
+import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=19';
 
-const V = 17; // bump with the recipe, so browsers fetch the new chat.js (keep the imports above in step)
+const V = 18; // bump with the recipe, so browsers fetch the new chat.js (keep the imports above in step)
 const MODELS = {
   qwen: { name: 'Qwen2.5 0.5B', note: 'Best answers. Understands many languages.', size: { webgpu: '2 GB', wasm: '512 MB' } },
   smol: { name: 'SmolLM2 360M', note: 'Lightest, for weaker computers. English only.', size: { webgpu: '1.45 GB', wasm: '365 MB' } },
@@ -81,7 +81,7 @@ function markdown(src) {
 // ---------- code colours ----------
 // highlight.js (the build with the common languages, ~130 KB), loaded the first time code shows up.
 // Its output is escaped HTML, so it's as safe as the plain text it replaces.
-const HLJS = 'https://cdn.jsdelivr.net/npm/@highlightjs/cdn-assets@11.11.1/es/highlight.min.js';
+const HLJS = new URL('../vendor/highlight/11.11.1/highlight.min.js', import.meta.url).href;
 const LANG_ALIAS = { html: 'xml', htm: 'xml', svg: 'xml', vue: 'xml', sh: 'bash', shell: 'bash', zsh: 'bash', ps: 'powershell', ps1: 'powershell', py: 'python', js: 'javascript', jsx: 'javascript', ts: 'typescript', tsx: 'typescript', yml: 'yaml', md: 'markdown', 'c++': 'cpp', cs: 'csharp' };
 let hljsP = null;
 async function colorize(root) {
@@ -109,10 +109,12 @@ let current = null;           // the open chat: { id, title, messages, updated }
 // LM Studio's models join MODELS as 'lms:<id>' once its server answers.
 let lmsState = 'unknown'; // 'unknown' | 'ok' | 'off' (server not reachable)
 const isLms = (k) => !!MODELS[k]?.lms;
-const lmsName = (id) => id.replace(/-(instruct|chat|it)$/i, '').replace(/^./, (c) => c.toUpperCase());
-function addLms({ id, context, quant, loaded }) {
-  MODELS[`lms:${id}`] = { lms: id, name: lmsName(id), context, quant, loaded };
+const lmsName = (id) => id.replace(/^[^/]+\//, '').replace(/-(instruct|chat|it)$/i, '').replace(/^./, (c) => c.toUpperCase());
+function addLms({ id, context, quant, loaded, vision }) {
+  MODELS[`lms:${id}`] = { lms: id, name: lmsName(id), context, quant, loaded, vision };
 }
+// Can the chosen model see images? Only LM Studio's vision models can, here.
+const sees = () => !!MODELS[model]?.vision;
 if (localStorage.getItem(PREFS)?.startsWith('lms:')) addLms({ id: localStorage.getItem(PREFS).slice(4), context: 4096 });
 let model = MODELS[localStorage.getItem(PREFS)] ? localStorage.getItem(PREFS) : 'qwen';
 // How many tokens the chosen model sees at once.
@@ -191,7 +193,14 @@ async function reply(messages, system) {
   if (!isLms(model)) return runner.call('reply', messages, { model, system });
   const fit = fitMessages(await tokenizer(), messages, { system, contextTokens: ctx() });
   if (!fit.fits) throw new Error(`The message is too long: ${fit.tokens} tokens, and at most ${fit.budget} fit.`);
-  return viaLms([{ role: 'system', content: system }, ...fit.messages]);
+  // fitMessages keeps only role and text, so the kept messages get their images back here.
+  const from = messages.length - fit.messages.length;
+  const kept = fit.messages.map((m, i) => {
+    const images = sees() ? messages[from + i].images : null;
+    if (!images?.length) return m;
+    return { role: m.role, content: [{ type: 'text', text: m.content }, ...images.map((url) => ({ type: 'image_url', image_url: { url } }))] };
+  });
+  return viaLms([{ role: 'system', content: system }, ...kept]);
 }
 
 async function summarize(transcript, previous, tok) {
@@ -259,7 +268,7 @@ function pickItem(key, m) {
   b.setAttribute('role', 'menuitemradio');
   b.setAttribute('aria-checked', String(key === model));
   const txt = el('span', 'pick-text');
-  if (m.lms) txt.append(el('strong', null, m.name), el('small', null, `${m.quant ? `${m.quant} · ` : ''}${m.context.toLocaleString()} tokens · ${m.loaded ? 'loaded' : 'loads on first message'}`));
+  if (m.lms) txt.append(el('strong', null, m.name), el('small', null, `${m.vision ? 'Sees images · ' : ''}${m.quant ? `${m.quant} · ` : ''}${m.context.toLocaleString()} tokens · ${m.loaded ? 'loaded' : 'loads on first message'}`));
   else txt.append(el('strong', null, m.name), el('span', null, m.note), el('small', null, `Download once: ${m.size.webgpu} (GPU) · ${m.size.wasm ? `${m.size.wasm} (CPU)` : 'GPU only'}`));
   const tick = el('span', 'pick-tick');
   tick.innerHTML = ICON.check;
@@ -622,8 +631,12 @@ async function answer() {
 async function send(text, files = []) {
   text = text.trim();
   if ((!text && !files.length) || answering || reading) return false;
+  if (files.some((f) => f.image) && !sees()) {
+    noteTurn(`${MODELS[model].name} can't see images. Pick a model marked "Sees images" (LM Studio vision models), or remove the image.`, 'err');
+    return false;
+  }
   const msg = { role: 'user', content: text };
-  if (files.length) msg.files = files.map(({ name, size, text: t, tokens, cut, pages }) => ({ name, size, text: t, tokens, cut, pages }));
+  if (files.length) msg.files = files.map(({ name, size, text: t, tokens, cut, pages, image }) => ({ name, size, text: t, tokens, cut, pages, image }));
   const tok = await tokenizer().catch(() => null);
   if (tok) {
     const one = fitMessages(tok, [forModel(msg)], { contextTokens: ctx() });
@@ -735,7 +748,7 @@ const liveMessages = (c) => (c?.messages ?? []).slice(summaryOf(c)?.upto ?? 0);
 
 // One message as transcript text for the summary.
 function lineOf(m) {
-  const files = (m.files ?? []).map((f) => `[shared file ${f.name}${f.cut ? ', first part only' : ''}]\n${f.text}\n[end of ${f.name}]\n`).join('');
+  const files = (m.files ?? []).map((f) => (f.image ? `[shared image ${f.name}]\n` : `[shared file ${f.name}${f.cut ? ', first part only' : ''}]\n${f.text}\n[end of ${f.name}]\n`)).join('');
   return `${m.role === 'user' ? 'User' : 'Assistant'}: ${files}${m.content}`;
 }
 
@@ -945,14 +958,38 @@ input.addEventListener('blur', () => { setTimeout(() => { $('slash').hidden = tr
 
 // ---------- files ----------
 // What the model is sent for a message: its files' text first, then what was typed.
+// Images go along as .images (data URLs) and only a model that sees images is sent them.
 function forModel(m) {
   if (!m.files?.length) return { role: m.role, content: m.content };
-  const files = m.files.map((f) => `File: ${f.name}${f.cut ? ' (only the first part of it)' : ''}\n-----\n${f.text}\n----- end of ${f.name} -----`).join('\n\n');
-  return { role: m.role, content: `${files}\n\n${m.content || 'Summarise this file.'}` };
+  const docs = m.files.filter((f) => !f.image), pics = m.files.filter((f) => f.image);
+  const files = docs.map((f) => `File: ${f.name}${f.cut ? ' (only the first part of it)' : ''}\n-----\n${f.text}\n----- end of ${f.name} -----`).join('\n\n');
+  const note = pics.map((f) => `[Image: ${f.name}]`).join(' ');
+  const ask = m.content || (pics.length && !docs.length ? 'Describe this image.' : 'Summarise this file.');
+  const out = { role: m.role, content: [files, note, ask].filter(Boolean).join('\n\n') };
+  if (pics.length) out.images = pics.map((f) => f.image);
+  return out;
+}
+
+// An image, made at most IMAGE_SIDE px on its longer side and saved as JPEG, so chats stay small enough to keep.
+const IMAGE_SIDE = 1024;
+const IMAGE_TOKENS = 512; // rough room an image takes in a vision model's memory
+async function readImage(file) {
+  if (file.size > 20 * 1048576) throw new Error(`${file.name} is over 20 MB.`);
+  const bmp = await createImageBitmap(file).catch(() => { throw new Error(`${file.name}: this image type can't be read.`); });
+  const k = Math.min(1, IMAGE_SIDE / Math.max(bmp.width, bmp.height));
+  const c = document.createElement('canvas');
+  c.width = Math.round(bmp.width * k);
+  c.height = Math.round(bmp.height * k);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff';
+  g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(bmp, 0, 0, c.width, c.height);
+  bmp.close();
+  return { image: c.toDataURL('image/jpeg', 0.85), w: c.width, h: c.height };
 }
 
 const TEXT_EXT = /\.(txt|md|markdown|csv|tsv|json|xml|html?|css|m?js|tsx?|jsx|php|py|java|c|cpp|h|cs|go|rb|rs|sh|bat|ps1|sql|ya?ml|ini|toml|log|srt|vtt)$/i;
-const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.10.38/build';
+const PDFJS = new URL('../vendor/pdfjs/4.10.38', import.meta.url).href;
 const FILE_ROOM = 150; // tokens kept free for the question that goes with the files
 let pending = [];      // files attached to the message being written
 let reading = 0;       // files still being read
@@ -963,8 +1000,8 @@ const canSend = () => !reading && (!!input.value.trim() || pending.length > 0);
 const tokenizer = () => loadTokenizer(isLms(model) ? 'qwen' : model);
 
 async function pdfText(file) {
-  const pdfjs = await import(`${PDFJS}/pdf.min.mjs`);
-  pdfjs.GlobalWorkerOptions.workerSrc = `${PDFJS}/pdf.worker.min.mjs`;
+  const pdfjs = await import(`${PDFJS}/pdf.min.js`);
+  pdfjs.GlobalWorkerOptions.workerSrc = `${PDFJS}/pdf.worker.min.js`;
   const doc = await pdfjs.getDocument({ data: new Uint8Array(await file.arrayBuffer()) }).promise;
   const pages = [];
   for (let n = 1; n <= Math.min(doc.numPages, 60); n++) {
@@ -992,7 +1029,7 @@ async function readFile(file) {
     return { text };
   }
   if (/\.(docx?|odt|rtf|pages)$/i.test(file.name)) throw new Error(`${file.name}: Word files can't be read yet. Save it as PDF or .txt first.`);
-  if (file.type.startsWith('image/')) throw new Error(`${file.name}: this chat model can't see pictures. The Playground can describe a photo.`);
+  if (file.type.startsWith('image/')) throw new Error(`${file.name}: this chat model can't see pictures. Pick an LM Studio model marked "Sees images".`);
   throw new Error(`${file.name}: only text and PDF files can be attached.`);
 }
 
@@ -1019,6 +1056,10 @@ async function addFiles(list) {
   for (const [i, file] of files.entries()) {
     const ph = placeholders[i];
     try {
+      if (file.type.startsWith('image/') && sees()) {
+        Object.assign(ph, { loading: false, ...(await readImage(file)), tokens: IMAGE_TOKENS });
+        continue;
+      }
       const { text, pages } = await readFile(file);
       if (!tok) throw new Error("the model's tokenizer didn't load, so the file can't be measured.");
       const base = countTokens(tok, []);
@@ -1044,11 +1085,11 @@ async function addFiles(list) {
 
 function fileChip(f, onRemove) {
   const li = el('li', `file-chip${f.loading ? ' loading' : ''}${f.cut ? ' cut' : ''}`);
-  const icon = el('span', 'fc-icon');
-  icon.innerHTML = ICON.file;
+  const icon = el('span', `fc-icon${f.image ? ' fc-thumb' : ''}`);
+  if (f.image) { const img = el('img'); img.src = f.image; img.alt = ''; icon.append(img); } else icon.innerHTML = ICON.file;
   const txt = el('span', 'fc-text');
   txt.append(el('span', 'fc-name', f.name));
-  const bits = f.loading ? ['Reading…'] : [sizeLabel(f.size), f.pages ? `${f.pages} page${f.pages === 1 ? '' : 's'}` : null, `${(f.tokens ?? 0).toLocaleString()} tokens`].filter(Boolean);
+  const bits = f.loading ? ['Reading…'] : f.image ? ['Image', f.w ? `${f.w}×${f.h}` : null, sizeLabel(f.size)].filter(Boolean) : [sizeLabel(f.size), f.pages ? `${f.pages} page${f.pages === 1 ? '' : 's'}` : null, `${(f.tokens ?? 0).toLocaleString()} tokens`].filter(Boolean);
   txt.append(el('span', 'fc-meta', bits.join(' · ')));
   if (f.cut) txt.append(el('span', 'fc-cut', `Too long: only the first ${f.cut}% fits`));
   li.title = f.cut ? `Only the first ${f.cut}% of ${f.name} fits in the model's memory, so the rest is left out.` : f.name;

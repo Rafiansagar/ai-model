@@ -3,7 +3,7 @@
 // and create the page file (a copy of caption.html with its data-page changed).
 
 // Bump after changing a recipe file, so browsers (and the demo workers) fetch the new one.
-export const RECIPE_VERSION = 4;
+export const RECIPE_VERSION = 5;
 
 const HFD = 'https://huggingface.co/datasets';
 export const SAMPLES = {
