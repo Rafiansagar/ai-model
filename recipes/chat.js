@@ -174,6 +174,30 @@ export async function summarize(transcript, { model = 'qwen', previous = '', onP
   return tidySummary(out[0].generated_text.at(-1).content, chat.tokenizer);
 }
 
+// The prompt for naming a chat from its question and answer.
+export function titleMessages(question, answer) {
+  const cut = (t, n) => (t.length > n ? `${t.slice(0, n)}…` : t);
+  return [
+    { role: 'system', content: 'You name conversations. Reply with a title of 2 to 6 words that says what the conversation is about. No quotes, no full stop, nothing else.' },
+    { role: 'user', content: `User: ${cut(question, 600)}\n\nAssistant: ${cut(answer, 400)}\n\nTitle:` },
+  ];
+}
+
+// The model's title, tidied: one line, no quotes, label or full stop. Empty when it isn't usable.
+export function cleanTitle(text) {
+  let t = (text ?? '').trim().split('\n')[0].replace(/^(title|chat title)\s*:\s*/i, '').replace(/[*_`#]/g, '').trim();
+  t = t.replace(/^["'“‘]+|["'”’]+$/g, '').replace(/[.:;,!]+$/, '').trim();
+  if (!t || t.split(/\s+/).length > 10) return '';
+  return t.length > 48 ? `${t.slice(0, 46).replace(/\s+\S*$/, '')}…` : t;
+}
+
+// Name a chat in a few words, from a question and its answer.
+export async function title(question, answer, { model = 'qwen', onProgress } = {}) {
+  await load({ model, onProgress });
+  const out = await chat(titleMessages(question, answer), { max_new_tokens: 16, do_sample: false });
+  return cleanTitle(out[0].generated_text.at(-1).content);
+}
+
 // Drop repeated lines, and a last line cut off by the length limit.
 export function tidySummary(text, tokenizer) {
   let lines = text.trim().split('\n').map((l) => l.trimEnd()).filter(Boolean);

@@ -3,13 +3,13 @@
 // stopped and the model unloaded before it can freeze the computer. LM Studio's models run in the
 // LM Studio app on this computer, reached through recipes/lmstudio.js.
 
-import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=15';
+import { createSafeRunner, Stopped } from '../recipes/safe-runner.js?v=17';
 // The same chat.js the worker runs, here only for its tokenizer: counting what fits in the context.
 import { MODELS as REPOS, SYSTEM, loadTokenizer, fitMessages, countTokens, countSummaryPrompt, withSummary,
-  summaryMessages, tidySummary, CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=15';
-import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=16';
+  summaryMessages, tidySummary, titleMessages, cleanTitle, CONTEXT_TOKENS, ANSWER_TOKENS, SUMMARY_TOKENS } from '../recipes/chat.js?v=17';
+import { LMS, listModels, chat as lmsChat } from '../recipes/lmstudio.js?v=17';
 
-const V = 15; // bump with the recipe, so browsers fetch the new chat.js (keep the imports above in step)
+const V = 17; // bump with the recipe, so browsers fetch the new chat.js (keep the imports above in step)
 const MODELS = {
   qwen: { name: 'Qwen2.5 0.5B', note: 'Best answers. Understands many languages.', size: { webgpu: '2 GB', wasm: '512 MB' } },
   smol: { name: 'SmolLM2 360M', note: 'Lightest, for weaker computers. English only.', size: { webgpu: '1.45 GB', wasm: '365 MB' } },
@@ -32,6 +32,7 @@ const ICON = {
   copy: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
   check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12l5 5 9-10"/></svg>',
   again: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7M20 5v6h-6"/></svg>',
+  pen: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M14 6l4 4"/></svg>',
   trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M10 7V5h4v2M7 7l1 12h8l1-12"/></svg>',
   file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/></svg>',
   x: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17"/></svg>',
@@ -198,6 +199,29 @@ async function summarize(transcript, previous, tok) {
   return tidySummary(await viaLms(summaryMessages(transcript, previous), { maxTokens: SUMMARY_TOKENS, status: 'summary' }), tok);
 }
 
+// ---------- chat titles ----------
+// A chat starts named after its first message; after the first real exchange the model names it.
+// Greetings ("hi", "hello there") say nothing about the chat, so naming waits for the next message.
+const GREETING = /^(hi+|hey+|hello+|hiya|yo|sup|good (morning|afternoon|evening)|how are you|what'?s up|thanks?( you)?|ok(ay)?)\b[\s!.?,]*(there|again)?[\s!.?]*$/i;
+const firstTitle = (text) => (text.length > 48 ? `${text.slice(0, 46)}…` : text);
+
+async function nameChat(chat) {
+  if (chat.named || chat.titled) return;
+  const msgs = chat.messages, a = msgs.at(-1), q = msgs.at(-2);
+  if (a?.role !== 'assistant' || q?.role !== 'user') return;
+  const question = forModel(q).content.trim();
+  if (!q.files?.length && (GREETING.test(question) || question.length < 6)) return;
+  setStatus('busy', 'Naming the chat…');
+  let t = '';
+  if (isLms(model)) t = cleanTitle(await viaLms(titleMessages(question, a.content), { maxTokens: 16, status: 'title' }));
+  else t = await runner.call('title', question, a.content, { model });
+  chat.titled = true; // one try per chat, so a weak model doesn't keep renaming it
+  if (!t || chat.named) return;
+  chat.title = t;
+  save();
+  renderHistory();
+}
+
 function setStatus(state, text) {
   $('status').dataset.state = state;
   $('statusText').textContent = text;
@@ -281,6 +305,12 @@ function renderHistory() {
     open.type = 'button';
     open.title = c.title;
     open.onclick = () => { stopAnswer(); openChat(c); if (mobile()) closeSide(); };
+    const ren = el('button', 'h-ren');
+    ren.type = 'button';
+    ren.setAttribute('aria-label', `Rename "${c.title}"`);
+    ren.innerHTML = ICON.pen;
+    ren.onclick = () => renameChat(c, li);
+    open.ondblclick = () => renameChat(c, li);
     const del = el('button', 'h-del');
     del.type = 'button';
     del.setAttribute('aria-label', `Delete "${c.title}"`);
@@ -291,10 +321,35 @@ function renderHistory() {
       save();
       if (c === current) newChat(); else renderHistory();
     };
-    li.append(open, del);
+    li.append(open, ren, del);
     list.append(li);
   }
   if (!chats.length) list.append(el('li', 'h-empty', 'No chats yet.'));
+}
+
+// Rename a chat in place: Enter or leaving the box saves, Escape cancels.
+function renameChat(c, li) {
+  const box = el('input', 'h-input');
+  box.value = c.title;
+  box.maxLength = 80;
+  box.setAttribute('aria-label', 'Chat name');
+  li.replaceChildren(box);
+  li.classList.add('editing');
+  box.focus();
+  box.select();
+  let done = false;
+  const finish = (keep) => {
+    if (done) return;
+    done = true;
+    const t = box.value.trim().replace(/\s+/g, ' ');
+    if (keep && t && t !== c.title) { c.title = t; c.named = true; save(); }
+    renderHistory();
+  };
+  box.onkeydown = (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+    if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); finish(false); }
+  };
+  box.onblur = () => finish(true);
 }
 
 // ---------- the thread ----------
@@ -530,6 +585,10 @@ async function answer() {
       colorize(ui.body);
       addTools({ tools: ui.tools, text, time });
     }
+    try { await nameChat(chat); } catch (err) {
+      console.warn('Naming the chat stopped:', err.message);
+      if (err instanceof Stopped && !isLms(model)) loaded = null;
+    }
   } catch (err) {
     console.error(err);
     const partial = live?.text.trim();
@@ -575,7 +634,7 @@ async function send(text, files = []) {
   }
   const title = text || files.map((f) => f.name).join(', ');
   if (!current) {
-    current = { id: Date.now().toString(36), title: title.length > 48 ? `${title.slice(0, 46)}…` : title, messages: [], updated: Date.now() };
+    current = { id: Date.now().toString(36), title: firstTitle(title), messages: [], updated: Date.now() };
     chats.unshift(current);
     setUrl(current.id, false); // the new chat takes over this address, so Back doesn't land on an empty chat
   } else if (chats[0] !== current) { chats = [current, ...chats.filter((c) => c !== current)]; }

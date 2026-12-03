@@ -71,6 +71,18 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 .h-del svg { width: 16px; height: 16px; }
 .history li:hover .h-del, .h-del:focus-visible { opacity: 1; }
 .h-del:hover { color: var(--err); background: var(--raise-2); }
+.h-ren {
+  display: grid; place-items: center; width: 30px; height: 30px; padding: 0;
+  background: none; border: 0; border-radius: 6px; color: var(--faint); opacity: 0;
+}
+.h-ren svg { width: 15px; height: 15px; }
+.history li:hover .h-ren, .h-ren:focus-visible { opacity: 1; }
+.h-ren:hover { color: var(--ink); background: var(--raise-2); }
+.history li.editing { background: var(--raise); }
+.h-input {
+  flex: 1; min-width: 0; height: 32px; margin: 2px; padding: 0 8px; font: inherit; font-size: 14px;
+  color: var(--ink); background: var(--bg, transparent); border: 1px solid var(--brass); border-radius: 6px; outline: none;
+}
 .h-empty { padding: 6px 10px; font-size: 13.5px; color: var(--faint); }
 .side-foot { padding: 12px 10px 4px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--faint); }
 .side-note { margin: 0 0 4px; }
